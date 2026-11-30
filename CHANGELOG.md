@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The read-only guard refuses `REPACK`, new in PostgreSQL 19.** It absorbs `VACUUM FULL` and `CLUSTER`, and
+  measured on 19.0 `BEGIN READ ONLY; REPACK t` rewrites the table under an ACCESS EXCLUSIVE lock instead of being
+  refused, so it joins `CLUSTER` and `VACUUM` on the leading-keyword list.
+
+### Changed
+- **The oam floor moves from 0.21.1 to 0.22.0, so the `postgres-mcp` launcher no longer runs the server on an older
+  oam.** Verified on oam 0.22.0 with a local PostgreSQL 19.0: an MCP handshake (23 tools) and a `pg_readonly` query
+  answered identically in four modes -- `node dist/index.js`, `POSTGRES_MCP_RUNTIME=oam` through the launcher,
+  `POSTGRES_MCP_SANDBOX=1` through the launcher, and the launcher hosted by `oam run` -- and the full suite with
+  `POSTGRES_MCP_INTEGRATION=1`, including the real-oam sandbox lane (pinned port admitted, adjacent port refused with
+  `ERR_ACCESS_DENIED`), passes. An `OAM_BIN` on 0.21.1 is named and passed over for the installed 0.22.0, and refused
+  (`RUNTIME=oam`, nothing else available) with the `oam self-update` remedy. The `NODE_OPTIONS` permission-flag
+  measurements behind the launcher's strip, the DNS measurement behind the sandbox docs, and oam dropping
+  `POSTGRES_MCP_SANDBOX` outside `--allow-env` were re-run on 0.22.0 and still hold.
+- **The bundled pg driver moves to 8.23.1, and the sandbox grant follows it for IPv6 hosts.** pg-connection-string
+  2.14.1 drops the brackets of an IPv6 URL host, so `postgres://[::1]:5432/db` now dials `::1`, and oam matches the
+  net grant against that literal (`--allow-net=[::1]:5432` refuses it). The launcher grants `::1:5432` for that DSN;
+  a sandboxed `pg_readonly` over it was verified on oam 0.22.0. A `?host=[::1]` parameter is still passed through as
+  written, as pg does.
+- The Yaw MCP floor moves from 1.1.16 to 1.1.18. Re-tested with `@yawlabs/mcp-compliance` 0.20.4 -- the range
+  `@yawlabs/mcp@1.1.18` pins (unchanged, `^0.20.4`) -- against this tree over stdio: grade **A**, 59/60 with all 21
+  required tests passing, spec 2026-07-28; the one failure is still the optional `security-tool-cross-reference`.
+- Dev dependencies: TypeScript 7 (`^7.0.2`), `@types/node` 26, `@biomejs/biome` 2.6.9 (config migrated to
+  `"preset": "recommended"`), `@types/pg` 8.23.1, esbuild 0.28.2.
+
+### Documentation
+- "Supported Postgres versions" names PostgreSQL 19 (released 2026-11-19; the integration suite was run against
+  19.0) and that upstream supports 15 through 19, and its table gains a PG19+ row.
+
 ## [0.14.2] - 2026-11-23
 
 ### Security
