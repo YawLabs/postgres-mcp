@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-11-29
+
 ### Security
 - **The read-only guard refuses `REPACK`, new in PostgreSQL 19.** It absorbs `VACUUM FULL` and `CLUSTER`, and
   measured on 19.0 `BEGIN READ ONLY; REPACK t` rewrites the table under an ACCESS EXCLUSIVE lock instead of being
