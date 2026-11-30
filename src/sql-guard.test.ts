@@ -74,6 +74,8 @@ describe("assertReadOnlyStatement: keywords", () => {
     "VACUUM t",
     "ANALYZE t",
     "CLUSTER t",
+    "REPACK t",
+    "REPACK (VERBOSE) t USING INDEX",
     "REINDEX TABLE t",
     "CHECKPOINT",
     "LISTEN c",

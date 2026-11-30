@@ -37,7 +37,10 @@ export const BLOCKED_CODE = "PGMCP_BLOCKED";
  *   - cursors, which would sidestep the row cap: DECLARE, FETCH, MOVE, CLOSE
  *   - COPY, including COPY ... TO PROGRAM
  *   - allowed in a read-only transaction but heavy or lock-taking: LOCK,
- *     VACUUM, ANALYZE, CLUSTER, REINDEX, CHECKPOINT
+ *     VACUUM, ANALYZE, CLUSTER, REPACK, REINDEX, CHECKPOINT. REPACK is new in
+ *     PostgreSQL 19 (it absorbs VACUUM FULL and CLUSTER); measured on 19.0,
+ *     `BEGIN READ ONLY; REPACK t` rewrites the table under an ACCESS
+ *     EXCLUSIVE lock instead of being refused
  *   - LISTEN, UNLISTEN, NOTIFY
  */
 const BLOCKED_KEYWORDS: ReadonlySet<string> = new Set([
@@ -66,6 +69,7 @@ const BLOCKED_KEYWORDS: ReadonlySet<string> = new Set([
   "PREPARE",
   "REINDEX",
   "RELEASE",
+  "REPACK",
   "RESET",
   "ROLLBACK",
   "SAVEPOINT",
