@@ -59,13 +59,13 @@
     "prepublishOnly": "npm run build"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.4.12",
+    "@biomejs/biome": "^2.6.9",
     "@modelcontextprotocol/server": "^2.4.0",
-    "@types/node": "^25.6.0",
-    "@types/pg": "^8.20.0",
-    "esbuild": "^0.28.0",
-    "pg": "^8.23.0",
-    "typescript": "^6.0.3",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
+    "pg": "^8.23.1",
+    "typescript": "^7.0.2",
     "zod": "^4.6.7"
   },
   "engines": {

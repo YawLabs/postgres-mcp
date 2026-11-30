@@ -1191,7 +1191,7 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
       const wrap = res.data?.wraparound_risk;
       assert.ok(wrap, `expected a wraparound_risk envelope, got ${JSON.stringify(res.data)}`);
       for (const key of ["autovacuum_freeze_max_age", "autovacuum_multixact_freeze_max_age"] as const) {
-        const value = wrap[key];
+        const value: unknown = wrap[key];
         assert.ok(
           typeof value === "number" && Number.isInteger(value) && value > 0,
           `${key} must be a positive integer divisor, got ${JSON.stringify(value)}`,

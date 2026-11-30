@@ -353,7 +353,9 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
     // validation, not "unvalidated".
     assert.match(sql, /COALESCE\(bool_and\(nn\.convalidated\), true\)/);
     assert.match(sql, /nn\.contype = 'n'/);
-    assert.equal((res.data?.columns?.[0] as Record<string, unknown>).not_null_validated, true);
+    const column = res.data?.columns?.[0] as Record<string, unknown> | undefined;
+    assert.ok(column, "expected a column row");
+    assert.equal(column.not_null_validated, true);
   });
 
   for (const version of [150_000, 170_000]) {
@@ -364,7 +366,9 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
       // Absent, not null: a NOT NULL constraint cannot be invalid before
       // PG18, so `not_null_validated: null` would read as "we could not tell"
       // about a question that does not arise on this server.
-      assert.equal("not_null_validated" in (res.data?.columns?.[0] as Record<string, unknown>), false);
+      const column = res.data?.columns?.[0] as Record<string, unknown> | undefined;
+      assert.ok(column, "expected a column row");
+      assert.equal("not_null_validated" in column, false);
     });
   }
 

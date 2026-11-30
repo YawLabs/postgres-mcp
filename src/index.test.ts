@@ -1195,7 +1195,11 @@ describe("launcher: sandboxEndpoint() grants", () => {
       ["postgres://db.example.com/app?host=", "x.example", undefined, "db.example.com:5432"],
       ["postgres://db%41.example/app", undefined, undefined, "dbA.example:5432"],
       ["postgres://u:p%zz@db.example.com:5432/app", undefined, undefined, "db.example.com:5432"],
-      ["postgres://u:hunter2@[::1]:5432/app", undefined, undefined, "[::1]:5432"],
+      // pg 8.23.1 dials an IPv6 URL host without its brackets, and oam matches
+      // the grant against that literal: "[::1]:5432" would refuse it.
+      ["postgres://u:hunter2@[::1]:5432/app", undefined, undefined, "::1:5432"],
+      ["postgres://u:hunter2@[0:0::1]/app", undefined, undefined, "::1:5432"],
+      ["postgres://db.example.com/app?host=[::1]", undefined, undefined, "[::1]:5432"],
       ["postgres:///app", "::1", undefined, "::1:5432"],
       ["postgresql://DB.Example.COM:5432/app", undefined, undefined, "DB.Example.COM:5432"],
       ["POSTGRES://h.example/app", undefined, undefined, "h.example:5432"],

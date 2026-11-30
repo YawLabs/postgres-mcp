@@ -12,7 +12,7 @@
  *
  * WHICH builds crash varies by version, so the native path is healthy only by
  * accident of what npm resolved. Measured on this host: arm64 2.5.4 exits 139
- * on a real check, while 2.4.16, 2.5.13 and the 2.5.1 this repo installs all
+ * on a real check, while 2.4.16, 2.5.13 and 2.5.1 (what this repo installed then) all
  * run correctly and check all 34 files.
  *
  * Nothing cheap distinguishes a good arm64 build from a bad one at runtime.

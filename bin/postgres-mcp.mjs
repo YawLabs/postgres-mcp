@@ -99,7 +99,7 @@
  *
  * The net grant is DERIVED at launch and must be the exact host:port string pg
  * passes to net.connect: oam compares that literal, case-sensitively, before DNS.
- * sandboxEndpoint() reproduces pg 8.23's resolution -- `?host=`/`?port=`, then the
+ * sandboxEndpoint() reproduces pg 8.23.1's resolution -- `?host=`/`?port=`, then the
  * URL's percent-decoded host and port, then PGHOST/PGPORT, then localhost:5432 --
  * and the suite checks it against the bundled pg. Host and port are both pinned: a
  * grant with no port admits every port on that host, and a comma would split the
@@ -453,7 +453,12 @@ function sandboxEndpoint(dsn, pghost, pgport) {
     if (!q.user) decodeURIComponent(url.username);
     part = "password";
     if (!q.password) decodeURIComponent(url.password);
-    const hostname = dummy ? "" : url.hostname;
+    // pg-connection-string 2.14.1 (pg 8.23.1) drops the brackets of an IPv6
+    // literal, so pg dials `::1`, not `[::1]`, and oam's grant has to name it
+    // the same way: measured on oam 0.22.0, `--allow-net=[::1]:5432` refuses
+    // net.connect(5432, "::1"), and `::1:5432` admits it. A `?host=[::1]`
+    // query parameter is passed through as written, brackets and all, as pg does.
+    const hostname = (dummy ? "" : url.hostname).replace(/^\[(.+)\]$/, "$1");
     let pathname = url.pathname;
     part = "host";
     if (q.host) {

@@ -468,7 +468,7 @@ describe("pg_health (stubbed connect, no live DB)", () => {
         // `!= null` semantics spelled out: under node:assert/strict a bare
         // notEqual(x, null) is `!==`, which `undefined` -- a field dropped
         // from the response -- passes as "populated".
-        const value = res.data?.[other];
+        const value: unknown = res.data?.[other];
         assert.ok(value !== null && value !== undefined, `${other} should still be populated`);
       }
     });
