@@ -122,10 +122,29 @@ describe("release.sh MCP Registry calls", () => {
   // kind is checked in pre-flight, before step 1, so a gho_ token cannot strand
   // a half-done release the way it stranded v0.15.0.
   it("checks the registry token is a classic ghp_ PAT before step 1", () => {
-    const check = releaseSh.indexOf("    ghp_*) ;;");
+    const check = releaseSh.indexOf("=~ ^ghp_[A-Za-z0-9_]+$ ]]");
     assert.ok(!releaseSh.includes("github_pat_*)"), "a fine-grained github_pat_ must not pass the pre-flight");
     assert.ok(check > 0, "release.sh: no PAT-kind check on the registry token");
     assert.ok(check < releaseSh.indexOf('\nstep 1 "'), "the PAT-kind check must run before step 1");
+  });
+
+  // The pre-flight pattern itself: a bare "ghp_" and a CR-terminated token
+  // (a CRLF line in a shell profile) must both fail it, as gho_ and a
+  // fine-grained github_pat_ do; a real classic token passes.
+  it("the registry-token pattern takes a classic PAT and nothing else", () => {
+    const m = releaseSh.match(/=~ (\^ghp_\[A-Za-z0-9_\]\+\$) \]\]/);
+    assert.ok(m, "release.sh: registry-token regex not found");
+    const re = new RegExp(m[1] as string);
+    assert.ok(re.test("ghp_AbC123_xyz"));
+    for (const bad of ["ghp_", "ghp_abc\r", "ghp_abc ", "gho_abc", "github_pat_abc", ""]) {
+      assert.ok(!re.test(bad), `must reject ${JSON.stringify(bad)}`);
+    }
+  });
+
+  // The PAT is handed to mcp-publisher in its environment, never in argv.
+  it("never puts the registry token on the mcp-publisher command line", () => {
+    assert.doesNotMatch(releaseSh, /login github -token/);
+    assert.match(releaseSh, /MCP_GITHUB_TOKEN="\$MCP_REGISTRY_TOKEN" mcp_bounded "\$MP" login github/);
   });
 
   // The tag goes on the commit whose parent was checked, not on a second read

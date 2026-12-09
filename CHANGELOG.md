@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`release.sh` lets only a classic PAT (`ghp_`) through the MCP Registry pre-flight**, as every YawLabs release script
   now does: a fine-grained `github_pat_` logs in but cannot be relied on to read the org roles the
   `io.github.YawLabs/*` grant needs. A classic `ghp_` with `read:org` published 0.15.1.
+- **The registry-token pre-flight is an anchored match, not a `ghp_*` glob.** The glob let a bare `ghp_` through, and a
+  token with a trailing CR (a CRLF line in a shell profile), and both would fail at the step-7 login after npm and
+  GitHub had shipped.
+- **`release.sh` hands the registry token to `mcp-publisher` in `MCP_GITHUB_TOKEN`, not on its command line**, where a
+  local process listing could read it. `mcp-publisher` reads that variable when `-token` is empty (through 1.8.23).
 - **The pinned `mcp-publisher` moves from 1.7.9 to 1.8.23**, the publisher verified against the registry's
   2026-12-06 GitHub-auth change, with the six sha256 sums from its `registry_1.8.23_checksums.txt`.
 
