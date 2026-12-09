@@ -385,7 +385,11 @@ export const adminTools = [
            bl.locktype AS lock_type
          FROM pg_catalog.pg_locks bl
          JOIN pg_catalog.pg_stat_activity blocked ON blocked.pid = bl.pid
-         JOIN LATERAL unnest(pg_blocking_pids(bl.pid)) AS bpid(pid) ON TRUE
+         -- DISTINCT, not a bare unnest: pg_blocking_pids() can repeat a PID
+         -- (the PG docs say so for parallel query, where the leader and its
+         -- workers' locks are reported under one PID), and the description
+         -- promises one row per (blocked_pid, blocking_pid) pair.
+         JOIN LATERAL (SELECT DISTINCT unnest(pg_blocking_pids(bl.pid))) AS bpid(pid) ON TRUE
          JOIN pg_catalog.pg_stat_activity blocking ON blocking.pid = bpid.pid
          WHERE NOT bl.granted
          ORDER BY blocked.query_start NULLS LAST
@@ -399,8 +403,9 @@ export const adminTools = [
     name: "pg_list_roles",
     description:
       "List database roles (users and groups) with their login/superuser/createdb/createrole " +
-      "attributes and inherited role memberships. Use this to answer 'who has access to this " +
-      "database?' without needing to read `pg_authid` directly.",
+      "attributes and DIRECT role memberships (`member_of`: the roles granted straight to it, " +
+      "not memberships reached through those roles). Use this to answer 'who has access to " +
+      "this database?' without needing to read `pg_authid` directly.",
     annotations: {
       title: "List roles",
       readOnlyHint: true,
@@ -446,6 +451,12 @@ export const adminTools = [
       }>(
         // Cast member_of to text[] so node-pg parses it into a JS array.
         // Without the cast, it comes back as the postgres text form `{a,b}`.
+        //
+        // DISTINCT because PG16+ keeps one pg_auth_members row per GRANTOR
+        // for a (roleid, member) pair: a role granted the same group by two
+        // different grantors would otherwise list that group twice. The
+        // ORDER BY has to repeat the DISTINCT expression exactly (the cast
+        // included) or postgres rejects the aggregate.
         `SELECT
            r.rolname AS name,
            r.rolcanlogin AS can_login,
@@ -455,7 +466,7 @@ export const adminTools = [
            r.rolreplication AS replication,
            r.rolbypassrls AS bypass_rls,
            COALESCE(
-             (SELECT array_agg(g.rolname::text ORDER BY g.rolname)
+             (SELECT array_agg(DISTINCT g.rolname::text ORDER BY g.rolname::text)
               FROM pg_catalog.pg_auth_members m
               JOIN pg_catalog.pg_roles g ON g.oid = m.roleid
               WHERE m.member = r.oid),
@@ -677,9 +688,13 @@ export const adminTools = [
     name: "pg_replication_status",
     description:
       "Replication overview: configured replication slots, connected replicas (from " +
-      "`pg_stat_replication`), and current WAL position. Use on primary to spot lagging or " +
-      "disconnected replicas, on replicas to see upstream status. Returns empty arrays on a " +
-      "standalone (non-replicated) database rather than erroring.",
+      "`pg_stat_replication`), this server's own WAL receiver (from `pg_stat_wal_receiver`), and " +
+      "current WAL position. Use on a primary to spot lagging or disconnected replicas; on a " +
+      "streaming replica, `wal_receiver` shows the upstream connection (status, sender host/port, " +
+      "last LSN the upstream reported, and how long since its last message). Returns empty arrays " +
+      "and `wal_receiver: null` on a standalone (non-replicated) database rather than erroring. " +
+      "`wal_receiver` is also null on a replica whose receiver is not running (e.g. one restoring " +
+      "from a WAL archive only, or between reconnect attempts).",
     annotations: {
       title: "Replication status",
       readOnlyHint: true,
@@ -735,12 +750,48 @@ export const adminTools = [
           replay_lag_seconds: z.number().nullable(),
         }),
       ),
+      // Every column but `pid` is nullable: pg_stat_wal_receiver shows a role
+      // without pg_read_all_stats the pid and nothing else (walreceiver.c), and
+      // the same declared-non-null trap as `replicas` above would then fail the
+      // whole call. `conninfo` is deliberately not read -- it is the upstream
+      // connection string, and only the password in it is obfuscated.
+      wal_receiver: z
+        .object({
+          pid: z.number(),
+          status: z
+            .string()
+            .nullable()
+            .describe(
+              "stopped | starting | streaming | waiting | restarting | stopping. Null when the role lacks pg_read_all_stats.",
+            ),
+          sender_host: z.string().nullable().describe("Upstream host (or socket directory) this replica streams from."),
+          sender_port: z.number().nullable(),
+          slot_name: z.string().nullable().describe("Replication slot on the upstream; null when none is used."),
+          receive_start_lsn: z.string().nullable().describe("LSN the receiver started streaming at."),
+          written_lsn: z.string().nullable().describe("Last LSN received and written to disk (not yet flushed)."),
+          flushed_lsn: z.string().nullable().describe("Last LSN received and flushed to disk."),
+          latest_end_lsn: z.string().nullable().describe("Last WAL position the upstream reported to this receiver."),
+          latest_end_time: z.string().nullable().describe("When latest_end_lsn was reported."),
+          last_msg_send_time: z.string().nullable().describe("Send time of the last message from the upstream."),
+          last_msg_receipt_time: z.string().nullable().describe("Receipt time of the last message from the upstream."),
+          last_msg_receipt_age_seconds: z
+            .number()
+            .nullable()
+            .describe(
+              "Seconds since the last message from the upstream arrived; a growing value means a stalled link.",
+            ),
+        })
+        .nullable()
+        .describe(
+          "This server's WAL receiver (pg_stat_wal_receiver). Null on a primary or standalone server, on a replica " +
+            "whose receiver is not running, and when the fetch failed -- check `_warnings`.",
+        ),
       _warnings: warningsField,
     }),
     handler: async () => {
-      // 3-way fanout sharing one connection -- see api.ts:withSharedClient.
+      // 4-way fanout sharing one connection -- see api.ts:withSharedClient.
       return withSharedClient(async (run) => {
-        const [slotsRes, replicasRes, walRes] = await Promise.all([
+        const [slotsRes, replicasRes, walRes, receiverRes] = await Promise.all([
           run<{
             slot_name: string;
             slot_type: string;
@@ -787,6 +838,42 @@ export const adminTools = [
                  ELSE pg_current_wal_lsn()::text
                END AS wal_position`,
           ),
+          // The view has zero rows unless a WAL receiver process is running,
+          // so a primary or standalone server needs no version or recovery
+          // gate here. Its column set has been stable since PG13 (which
+          // split received_lsn into written_lsn / flushed_lsn), the floor
+          // this server supports; measured unchanged on 19.0.
+          run<{
+            pid: number;
+            status: string | null;
+            sender_host: string | null;
+            sender_port: number | null;
+            slot_name: string | null;
+            receive_start_lsn: string | null;
+            written_lsn: string | null;
+            flushed_lsn: string | null;
+            latest_end_lsn: string | null;
+            latest_end_time: string | null;
+            last_msg_send_time: string | null;
+            last_msg_receipt_time: string | null;
+            last_msg_receipt_age_seconds: number | null;
+          }>(
+            `SELECT
+               pid,
+               status,
+               sender_host,
+               sender_port,
+               slot_name,
+               receive_start_lsn::text AS receive_start_lsn,
+               written_lsn::text AS written_lsn,
+               flushed_lsn::text AS flushed_lsn,
+               latest_end_lsn::text AS latest_end_lsn,
+               latest_end_time::text AS latest_end_time,
+               last_msg_send_time::text AS last_msg_send_time,
+               last_msg_receipt_time::text AS last_msg_receipt_time,
+               EXTRACT(EPOCH FROM (now() - last_msg_receipt_time))::numeric(10, 2)::float8 AS last_msg_receipt_age_seconds
+             FROM pg_catalog.pg_stat_wal_receiver`,
+          ),
         ]);
 
         // Partial-failure surfacing matches pg_health / pg_describe_table /
@@ -812,6 +899,13 @@ export const adminTools = [
             `${redacted} replica row(s) have null state / sync_state / lag: the connecting role lacks pg_read_all_stats`,
           );
         }
+        if (!receiverRes.ok) warnings.push(`wal_receiver fetch failed: ${receiverRes.error}`);
+        const walReceiver = receiverRes.ok ? (receiverRes.data?.[0] ?? null) : null;
+        // Same redaction as pg_stat_replication: a running receiver shows only
+        // its pid to a role without pg_read_all_stats.
+        if (walReceiver !== null && walReceiver.status === null) {
+          warnings.push("wal_receiver has null status / sender / LSNs: the connecting role lacks pg_read_all_stats");
+        }
 
         return {
           ok: true,
@@ -820,6 +914,7 @@ export const adminTools = [
             wal_position: walRes.ok ? (walRes.data?.[0]?.wal_position ?? null) : null,
             slots: slotsRes.ok ? (slotsRes.data ?? []) : [],
             replicas,
+            wal_receiver: walReceiver,
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };

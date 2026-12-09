@@ -583,10 +583,16 @@ export const explainTools = [
       // allowed, route through the rollback variant so the plan comes back
       // but any write the user asked to analyze does not persist. Without
       // ALLOW_WRITES, read-only is fine: reads work, writes fail with 25006.
+      //
+      // GENERIC_PLAN (never with analyze or params, both refused above) leaves
+      // `$n` unbound, which the extended protocol refuses at BIND (08P01).
+      // planUnboundPlaceholders takes that refusal as proof the text is one
+      // statement and plans the same text on the simple protocol, still READ
+      // ONLY; see RunUserSqlOptions in api.ts.
       const result: ApiResponse =
         analyze && isWritesAllowed()
           ? await runReadWriteRollback(explainSql, params ?? [], hooks)
-          : await runReadOnly(explainSql, params ?? [], hooks);
+          : await runReadOnly(explainSql, params ?? [], hooks, { planUnboundPlaceholders: generic_plan });
 
       if (!result.ok) return result;
 

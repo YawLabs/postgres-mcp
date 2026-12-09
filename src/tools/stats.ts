@@ -195,7 +195,15 @@ export const statsTools = [
     outputSchema: z.object({
       rows: z.array(
         z.object({
-          query: z.string().describe("Normalized text: constants replaced with `$1`, `$2`, ..."),
+          query: z
+            .string()
+            .nullable()
+            .describe(
+              "Normalized text: constants replaced with `$1`, `$2`, .... Null when pg_stat_statements " +
+                "lost its external query-text file (garbage-collected or reset); the counters are still " +
+                "real. The literal '<insufficient privilege>' means another role's statement and this " +
+                "role lacks pg_read_all_stats.",
+            ),
           calls: z.string().describe("Bigint as a decimal string."),
           total_time_ms: z.number(),
           mean_time_ms: z.number(),
@@ -313,7 +321,7 @@ export const statsTools = [
       return withSharedClient(async (run) => {
         const [rowsRes, infoRes] = await Promise.all([
           run<{
-            query: string;
+            query: string | null;
             calls: string;
             total_time_ms: number;
             mean_time_ms: number;

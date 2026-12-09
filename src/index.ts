@@ -3,7 +3,7 @@
 import { writeSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { isWritesAllowed, shutdown } from "./api.js";
+import { isWritesAllowed, shareShutdown, shutdown } from "./api.js";
 import { initAudit } from "./audit.js";
 import { wrapToolHandler } from "./mcp-wrapper.js";
 import { runRolePreflight } from "./preflight.js";
@@ -239,18 +239,11 @@ void runRolePreflight(writesAllowed);
 
 // Clean shutdown: release pool connections when the transport closes.
 // SIGINT, SIGTERM, and stdin 'end' can all fire near-simultaneously (e.g. a
-// client closes stdin and the shell also sends SIGTERM). Guard so the second
-// trigger returns early instead of double-running shutdown() / racing exit().
-let exiting = false;
-const cleanup = async () => {
-  if (exiting) return;
-  exiting = true;
-  try {
-    await shutdown();
-  } catch {
-    // Best-effort - process is exiting.
-  }
-};
+// client closes stdin and the shell also sends SIGTERM). shareShutdown makes
+// every trigger await the SAME shutdown, so a later trigger neither re-runs it
+// nor reaches its process.exit() while the first trigger's pool.end() is still
+// in flight.
+const cleanup = shareShutdown(shutdown);
 process.on("SIGINT", () => {
   void cleanup().finally(() => process.exit(0));
 });

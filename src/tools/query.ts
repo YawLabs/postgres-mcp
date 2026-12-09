@@ -116,7 +116,9 @@ export const queryTools = [
       "null, arrays (for postgres arrays / ANY), or objects (for json/jsonb columns). Dates and " +
       "UUIDs can be passed as ISO strings. Large result sets are truncated to " +
       "POSTGRES_MAX_ROWS (default 1000) with a `truncated: true` flag; a result over " +
-      "POSTGRES_MAX_RESULT_BYTES fails instead. Session state does not carry over between calls. " +
+      "POSTGRES_MAX_RESULT_BYTES fails instead. With `ALLOW_WRITES`, a truncated statement still " +
+      "runs to completion before COMMIT (so a function it calls runs for every row), which makes " +
+      "a large read cost the full scan: add a LIMIT. Session state does not carry over between calls. " +
       "Every statement runs inside a transaction block, with or without `ALLOW_WRITES`, so " +
       "statements that refuse one (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, " +
       "ALTER SYSTEM) cannot be run through this tool; use psql or a migration tool for those.",

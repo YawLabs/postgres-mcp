@@ -20,6 +20,7 @@ import {
   FIXTURE_SCHEMA,
   hypopgAvailable,
   integrationEnabled,
+  probeServerVersionNum,
   runMarkerQueryInOtherDatabase,
   setupFixtures,
   teardownFixtures,
@@ -388,6 +389,39 @@ describe("integration: query / explain / health / top_queries", { skip: !integra
         if (originalTimeout === undefined) delete process.env.POSTGRES_STATEMENT_TIMEOUT_MS;
         else process.env.POSTGRES_STATEMENT_TIMEOUT_MS = originalTimeout;
         await shutdown();
+      }
+    });
+
+    // A cursor evaluates only the rows FETCHed, and pg_query with ALLOW_WRITES
+    // COMMITs: a truncated SELECT that writes per row used to commit after
+    // POSTGRES_MAX_ROWS + 1 rows. The read-write path now MOVEs the cursor to
+    // its end, so every row is evaluated (none shipped) before the COMMIT.
+    // nextval counts the evaluated rows and survives the commit.
+    it("a truncated read-write SELECT runs to completion before it commits", async () => {
+      const originalWrites = process.env.ALLOW_WRITES;
+      const originalMaxRows = process.env.POSTGRES_MAX_ROWS;
+      process.env.ALLOW_WRITES = "1";
+      process.env.POSTGRES_MAX_ROWS = "5";
+      try {
+        const mk = await runInternal(`CREATE SEQUENCE ${FIXTURE_SCHEMA}.move_probe_seq`);
+        assert.equal(mk.ok, true, `sequence setup failed: ${mk.error}`);
+        const res = (await pgQuery.handler({
+          sql: `SELECT nextval('${FIXTURE_SCHEMA}.move_probe_seq') AS n FROM generate_series(1, 50)`,
+        })) as { ok: boolean; error?: string; data?: { rows: unknown[]; truncated?: boolean } };
+        assert.equal(res.ok, true, res.error);
+        assert.equal(res.data?.truncated, true);
+        assert.equal(res.data?.rows.length, 5);
+        const after = await runInternal<{ v: string }>(
+          `SELECT last_value::text AS v FROM ${FIXTURE_SCHEMA}.move_probe_seq`,
+        );
+        assert.equal(after.ok, true, `sequence read failed: ${after.error}`);
+        assert.equal(after.data?.[0]?.v, "50", "the statement stopped at the FETCH instead of running to its end");
+      } finally {
+        await runInternal(`DROP SEQUENCE IF EXISTS ${FIXTURE_SCHEMA}.move_probe_seq`);
+        if (originalWrites === undefined) delete process.env.ALLOW_WRITES;
+        else process.env.ALLOW_WRITES = originalWrites;
+        if (originalMaxRows === undefined) delete process.env.POSTGRES_MAX_ROWS;
+        else process.env.POSTGRES_MAX_ROWS = originalMaxRows;
       }
     });
 
@@ -858,6 +892,40 @@ describe("integration: query / explain / health / top_queries", { skip: !integra
   });
 
   describe("pg_explain", () => {
+    // GENERIC_PLAN exists for SQL with unbound `$n`, which the extended protocol
+    // refuses at BIND (08P01). The plan must come from the simple protocol --
+    // and a real one: a bound NULL would have collapsed it to a Result node.
+    it("generic_plan plans a statement whose placeholders have no values (PostgreSQL 16+)", async (t) => {
+      if ((await probeServerVersionNum()) < 160_000) {
+        t.skip("GENERIC_PLAN needs PostgreSQL 16+");
+        return;
+      }
+      const res = (await pgExplain.handler({
+        sql: `SELECT * FROM ${FIXTURE_SCHEMA}.posts WHERE user_id = $1`,
+        generic_plan: true,
+      })) as { ok: boolean; error?: string; data?: { plan: string } };
+      assert.equal(res.ok, true, res.error);
+      assert.match(res.data?.plan ?? "", /Scan/);
+      assert.match(res.data?.plan ?? "", /\$1/);
+      assert.doesNotMatch(res.data?.plan ?? "", /One-Time Filter: false/);
+    });
+
+    // The simple protocol runs stacked statements; the single-statement proof
+    // before it is what keeps a COMMIT from ending the READ ONLY transaction.
+    it("generic_plan still refuses stacked statements", async (t) => {
+      if ((await probeServerVersionNum()) < 160_000) {
+        t.skip("GENERIC_PLAN needs PostgreSQL 16+");
+        return;
+      }
+      const res = (await pgExplain.handler({
+        sql: `SELECT * FROM ${FIXTURE_SCHEMA}.posts WHERE user_id = $1; COMMIT; DROP TABLE ${FIXTURE_SCHEMA}.posts`,
+        generic_plan: true,
+      })) as { ok: boolean; error?: string };
+      assert.equal(res.ok, false);
+      const check = await runInternal(`SELECT 1 FROM ${FIXTURE_SCHEMA}.posts LIMIT 1`);
+      assert.equal(check.ok, true, `posts is gone: ${check.error}`);
+    });
+
     it("returns a text plan by default", async () => {
       const res = (await pgExplain.handler({
         sql: `SELECT * FROM ${FIXTURE_SCHEMA}.posts WHERE user_id = $1`,

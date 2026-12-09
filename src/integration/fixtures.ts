@@ -30,9 +30,10 @@ export const FIXTURE_MEMBER_ROLE = "mcp_test_member";
 // Limited-privilege login role used by the pg_replication_status _warnings
 // partial-failure test. The role has CONNECT only -- no pg_monitor, no
 // REPLICATION attribute. On a standalone cluster only ONE of the handler's
-// three sub-queries is actually privilege-gated for this role: the
+// four sub-queries is actually privilege-gated for this role: the
 // wal_position fetch, pg_current_wal_lsn(). The slots (pg_replication_slots)
-// and replicas (pg_stat_replication) sub-queries return empty rows even to a
+// and replicas (pg_stat_replication) sub-queries, and the PUBLIC-readable
+// wal_receiver one (pg_stat_wal_receiver), return empty rows even to a
 // non-pg_monitor role on an instance with no slots / no replicas, so they
 // succeed rather than warn. To force a real permission-denied the test also
 // REVOKEs PUBLIC EXECUTE on pg_current_wal_lsn(); the role then hits 42501 on

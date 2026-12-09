@@ -1211,7 +1211,7 @@ interface StubOptions {
    * Rows pg_stat_statements' ranking query returns, as `{query, calls}`. Empty
    * by default -- the "installed but nothing recorded" case.
    */
-  topQueries?: { query: string; calls: string }[];
+  topQueries?: { query: string | null; calls: string }[];
 }
 
 interface StubSession {
@@ -1650,6 +1650,47 @@ describe("pg_index_advisor input guards", () => {
       // Stub baseline cost is 1000; only the 100-call row survives. Had the
       // 500-call SET row been kept, its weight alone would add 500_000 here.
       assert.equal(result.data?.baseline_workload_cost, 100_000);
+    });
+  });
+
+  it("filters NULL and '<insufficient privilege>' query text in SQL, ahead of the LIMIT", async () => {
+    // pg_stat_statements reports query = NULL once its external query-text
+    // file is lost, and '<insufficient privilege>' for another role's rows
+    // without pg_read_all_stats. Filtering in SQL (not JS) keeps those rows
+    // from eating the top-N slots; the stub cannot evaluate WHERE, so the SQL
+    // text is what is pinned.
+    await withStubbedServer(
+      { topQueries: [{ query: "SELECT * FROM users WHERE status = 'active'", calls: "1" }] },
+      async (session) => {
+        const result = (await pgIndexAdvisor.handler({})) as { ok: boolean; error?: string };
+        assert.equal(result.ok, true, result.error);
+        const ranking = session.texts().find((t) => t.includes("FROM pg_stat_statements") && t.includes("ORDER BY"));
+        assert.ok(ranking, "no pg_stat_statements workload query issued");
+        const where = ranking.slice(0, ranking.indexOf("ORDER BY"));
+        assert.match(where, /AND query IS NOT NULL/);
+        assert.match(where, /AND query <> '<insufficient privilege>'/);
+      },
+    );
+  });
+
+  it("skips a NULL query row that reaches it instead of failing the call with a TypeError", async () => {
+    // The guard throws a TypeError (not a GuardError) on a non-string, and
+    // refuseBlocked rethrows that -- one lost-text row used to fail the tool.
+    const topQueries = [
+      { query: null, calls: "900" },
+      { query: "SELECT * FROM users WHERE status = 'active'", calls: "100" },
+    ];
+    await withStubbedServer({ topQueries }, async () => {
+      const result = (await pgIndexAdvisor.handler({})) as {
+        ok: boolean;
+        error?: string;
+        data?: { statements?: { sql: string }[] };
+      };
+      assert.equal(result.ok, true, result.error);
+      assert.deepEqual(
+        (result.data?.statements ?? []).map((s) => s.sql),
+        ["SELECT * FROM users WHERE status = 'active'"],
+      );
     });
   });
 });
@@ -2716,10 +2757,17 @@ describe("pg_index_advisor end-to-end against a stubbed server", () => {
     await withStubbedServer({}, async () => {
       // No `statements` argument, so the workload comes from pg_stat_statements.
       // The stub's pool query returns no rows for the ranking select, which is
-      // the "installed but nothing recorded" case.
+      // the "installed but nothing readable" case -- which, with the SQL
+      // filter on NULL and '<insufficient privilege>' text, also covers a role
+      // that cannot read other roles' statements. The message must name the
+      // skipped rows and the pg_read_all_stats remedy, not only "run the
+      // workload".
       const result = (await pgIndexAdvisor.handler({})) as { ok: boolean; error?: string };
       assert.equal(result.ok, false);
-      assert.match(result.error ?? "", /recorded no statements/);
+      assert.match(result.error ?? "", /recorded no readable statements/);
+      assert.match(result.error ?? "", /query text was lost/);
+      assert.match(result.error ?? "", /grant pg_read_all_stats/);
+      assert.match(result.error ?? "", /pass `statements` explicitly/);
     });
   });
 

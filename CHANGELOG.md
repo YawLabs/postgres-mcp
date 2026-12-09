@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`pg_explain` with `generic_plan` works on statements that have `$n` placeholders, the only case it exists for.**
+  The extended protocol refused them (`08P01 bind message supplies 0 parameters`). After the extended-protocol run
+  proves the text is a single statement, the same text is now planned over the simple protocol inside the same
+  `BEGIN READ ONLY`, with the deadline and byte cap still applied. A stacked payload is still refused before the
+  simple-protocol run.
+- **`pg_query` with `ALLOW_WRITES` no longer commits a partly run statement.** A row-returning statement goes through a
+  cursor, and only the fetched rows were evaluated, so `SELECT my_write_fn(id) FROM big` ran the function for about
+  `POSTGRES_MAX_ROWS` rows and then committed. A truncated result now runs `MOVE FORWARD ALL` before COMMIT, so the
+  statement completes (and a large read costs the full scan: add a LIMIT). The read-only path is unchanged.
+- **The read-only error no longer tells you to set `ALLOW_WRITES=1` when it is already set.** On a hot standby or a role
+  with `default_transaction_read_only`, it now says the server or role forces read-only.
+- **Shutdown waits for the pool to close when two exit triggers fire together** (for example SIGTERM plus stdin
+  closing). The second trigger used to exit while the first was still in `pool.end()`.
+- **`pg_list_roles` lists each `member_of` role once on PostgreSQL 16+**, where `pg_auth_members` keeps a row per
+  grantor. Its description now says direct memberships, which is what it reads.
+- **`pg_inspect_locks` returns one row per (blocked, blocking) pair**, as its description promises.
+  `pg_blocking_pids` can repeat a PID under parallel query.
+- **A `pg_stat_statements` row with lost query text no longer breaks `pg_top_queries` or `pg_index_advisor`.**
+  `pg_top_queries` returns `query: null` for it. The advisor filters rows with NULL or `<insufficient privilege>` text
+  in SQL, so they do not take top-N slots, and its empty-workload error names those cases.
+- **`release.sh` refuses to tag commits it did not test, and the bump commit holds only the bump files.** HEAD is
+  recorded before lint and tests and checked before the bump, the bump commit and the tag. The bump commit uses an
+  explicit pathspec, so files another session staged stay out of it.
+
+### Added
+- **`pg_replication_status` reports this server's WAL receiver** (`wal_receiver`, from `pg_stat_wal_receiver`), so on a
+  replica it shows the upstream connection. Null on a primary.
+
 ## [0.14.3] - 2026-11-29
 
 ### Security

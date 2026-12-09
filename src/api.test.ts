@@ -15,7 +15,9 @@ import {
   getStatementTimeoutMs,
   isWritesAllowed,
   runReadOnly,
+  runReadWrite,
   safeResolveTypeNames,
+  shareShutdown,
   shutdown,
   toQueryResult,
 } from "./api.js";
@@ -1107,5 +1109,311 @@ describe("getServerVersionNum", () => {
       "the pre-shutdown version was republished into the new pool's cache",
     );
     assert.equal(fresh.state.queries, 1, "the stale reading short-circuited the fresh probe");
+  });
+});
+
+// With ALLOW_WRITES already set, "Set ALLOW_WRITES=1" sends the agent in a loop.
+describe("formatPgError on SQLSTATE 25006 with ALLOW_WRITES set", () => {
+  const saved = process.env.ALLOW_WRITES;
+  beforeEach(() => {
+    process.env.ALLOW_WRITES = "1";
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.ALLOW_WRITES;
+    else process.env.ALLOW_WRITES = saved;
+  });
+  const readOnly = () =>
+    Object.assign(new Error("cannot execute INSERT in a read-only transaction"), { code: "25006" });
+
+  it("blames the server or role outside this server's own READ ONLY transaction", () => {
+    const text = formatPgError(readOnly(), "INSERT INTO t VALUES (1)");
+    assert.match(text, /^Write blocked: the server or the role forces read-only/);
+    assert.match(text, /hot standby/);
+    assert.match(text, /default_transaction_read_only/);
+    assert.doesNotMatch(text, /Set ALLOW_WRITES=1/);
+    assert.match(text, /Original error: cannot execute INSERT/);
+  });
+
+  it("says the call itself is read-only inside this server's READ ONLY transaction", () => {
+    const text = formatPgError(readOnly(), "INSERT INTO t VALUES (1)", true);
+    assert.match(text, /^Write blocked: this call runs in a READ ONLY transaction whatever ALLOW_WRITES says/);
+    assert.match(text, /pg_query/);
+    assert.doesNotMatch(text, /Set ALLOW_WRITES=1/);
+  });
+
+  it("still gives the transaction-block explanation where that is the real reason", () => {
+    assert.match(
+      formatPgError(
+        Object.assign(new Error("cannot execute CREATE INDEX in a read-only transaction"), { code: "25006" }),
+        "CREATE INDEX CONCURRENTLY i ON t (a)",
+      ),
+      /^Blocked by read-only mode, but ALLOW_WRITES=1 would not help/,
+    );
+  });
+});
+
+/** One statement a recording fake client saw. */
+interface SeenStatement {
+  text: string;
+  values: unknown[] | undefined;
+  queryMode: string | undefined;
+}
+
+// The user-SQL runners against a fake client that records the protocol each
+// statement went out on, so the cursor / MOVE / simple-protocol choices are
+// visible.
+describe("user-SQL runners statement sequence (recording fake client)", () => {
+  const ENV_KEYS = ["DATABASE_URL", "POSTGRES_QUERY_DEADLINE_MS", "POSTGRES_MAX_ROWS", "ALLOW_WRITES"] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  const originalPoolConnect = pg.Pool.prototype.connect;
+  const originalPoolQuery = pg.Pool.prototype.query;
+  let seen: SeenStatement[] = [];
+
+  const pgError = (message: string, code: string) => Object.assign(new Error(message), { code });
+
+  /** A pooled client that answers `respond`, else an empty result. */
+  function useRecordingClient(respond: (s: SeenStatement) => Promise<unknown> | undefined): void {
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const s: SeenStatement =
+          typeof config === "string"
+            ? { text: config, values: undefined, queryMode: undefined }
+            : {
+                text: (config as { text: string }).text,
+                values: (config as { values?: unknown[] }).values,
+                queryMode: (config as { queryMode?: string }).queryMode,
+              };
+        seen.push(s);
+        const answer = respond(s);
+        if (answer !== undefined) return answer;
+        if (s.text.startsWith("SELECT pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    // Type-name resolution is the only pool-level read these runs can make.
+    pg.Pool.prototype.query = (() =>
+      Promise.resolve({ rows: [], fields: [], rowCount: 0 })) as unknown as typeof pg.Pool.prototype.query;
+  }
+
+  const fetchRows = (n: number) => ({
+    rows: Array.from({ length: n }, (_, i) => ({ n: i })),
+    fields: [],
+    command: "FETCH",
+    rowCount: n,
+  });
+
+  beforeEach(async () => {
+    for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+    delete process.env.POSTGRES_QUERY_DEADLINE_MS;
+    process.env.POSTGRES_MAX_ROWS = "2";
+    delete process.env.ALLOW_WRITES;
+    seen = [];
+    await shutdown();
+  });
+
+  afterEach(async () => {
+    pg.Pool.prototype.connect = originalPoolConnect;
+    pg.Pool.prototype.query = originalPoolQuery;
+    await shutdown();
+    for (const key of ENV_KEYS) {
+      const value = savedEnv.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const texts = () => seen.map((s) => s.text);
+
+  it("runReadWrite finishes a truncated cursor with MOVE FORWARD ALL before CLOSE and COMMIT", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useRecordingClient((s) => (s.text.startsWith("FETCH") ? Promise.resolve(fetchRows(3)) : undefined));
+    const res = await runReadWrite("SELECT my_write_fn(id) FROM big");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.truncated, true);
+    const t = texts();
+    const move = t.indexOf("MOVE FORWARD ALL IN __pgmcp_cur");
+    assert.ok(move > t.indexOf("FETCH 3 FROM __pgmcp_cur"), JSON.stringify(t));
+    assert.ok(move < t.indexOf("CLOSE __pgmcp_cur"), JSON.stringify(t));
+    assert.ok(move < t.indexOf("COMMIT"), JSON.stringify(t));
+  });
+
+  it("runReadWrite sends no MOVE when the FETCH came back short (the statement already ran to its end)", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useRecordingClient((s) => (s.text.startsWith("FETCH") ? Promise.resolve(fetchRows(2)) : undefined));
+    const res = await runReadWrite("SELECT 1");
+    assert.equal(res.ok, true, res.error);
+    assert.notEqual(res.data?.truncated, true);
+    assert.ok(!texts().some((t) => t.startsWith("MOVE")), JSON.stringify(texts()));
+    assert.ok(texts().includes("COMMIT"));
+  });
+
+  it("runReadWrite does not COMMIT when the MOVE fails", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useRecordingClient((s) => {
+      if (s.text.startsWith("FETCH")) return Promise.resolve(fetchRows(3));
+      if (s.text.startsWith("MOVE")) return Promise.reject(pgError("division by zero", "22012"));
+      return undefined;
+    });
+    const res = await runReadWrite("SELECT 1 / (n - 5) FROM generate_series(1, 10) n");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /division by zero \(code: 22012\)/);
+    assert.ok(!texts().includes("COMMIT"), JSON.stringify(texts()));
+    assert.ok(texts().includes("ROLLBACK"));
+  });
+
+  it("runReadOnly never sends MOVE, even for a truncated result", async () => {
+    useRecordingClient((s) => (s.text.startsWith("FETCH") ? Promise.resolve(fetchRows(3)) : undefined));
+    const res = await runReadOnly("SELECT generate_series(1, 10)");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.truncated, true);
+    assert.ok(!texts().some((t) => t.startsWith("MOVE")), JSON.stringify(texts()));
+  });
+
+  it("runReadWrite passes the statement to formatPgError", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useRecordingClient((s) => {
+      if (s.text.startsWith("DECLARE")) return Promise.reject(pgError('syntax error at or near "CREATE"', "42601"));
+      if (s.text.startsWith("CREATE INDEX")) {
+        return Promise.reject(pgError("cannot execute CREATE INDEX in a read-only transaction", "25006"));
+      }
+      return undefined;
+    });
+    const res = await runReadWrite("CREATE INDEX CONCURRENTLY i ON t (a)");
+    assert.equal(res.ok, false);
+    // Without the SQL the CONCURRENTLY form is invisible, and the server/role
+    // message would be given instead.
+    assert.match(res.error ?? "", /^Blocked by read-only mode, but ALLOW_WRITES=1 would not help/);
+  });
+
+  it("runReadOnly with ALLOW_WRITES set says the call itself is read-only on a 25006", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useRecordingClient((s) => {
+      if (s.text.startsWith("DECLARE")) return Promise.reject(pgError('syntax error at or near "INSERT"', "42601"));
+      if (s.text.startsWith("INSERT")) {
+        return Promise.reject(pgError("cannot execute INSERT in a read-only transaction", "25006"));
+      }
+      return undefined;
+    });
+    const res = await runReadOnly("INSERT INTO t VALUES (1)");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /^Write blocked: this call runs in a READ ONLY transaction/);
+  });
+
+  describe("planUnboundPlaceholders", () => {
+    const SQL = "EXPLAIN (GENERIC_PLAN) SELECT * FROM t WHERE id = $1";
+    const plan = { rows: [{ "QUERY PLAN": "Index Scan" }], fields: [], command: "EXPLAIN", rowCount: 1 };
+
+    /** DECLARE refuses an EXPLAIN; the extended run fails `extendedCode`, the simple one plans. */
+    function useGenericPlanServer(extendedCode: string | undefined): void {
+      useRecordingClient((s) => {
+        if (s.text.startsWith("DECLARE")) return Promise.reject(pgError('syntax error at or near "EXPLAIN"', "42601"));
+        if (s.text === SQL && s.queryMode === "extended") {
+          if (extendedCode === undefined) return Promise.resolve(plan);
+          return Promise.reject(pgError("bind message supplies 0 parameters", extendedCode));
+        }
+        if (s.text === SQL) return Promise.resolve(plan);
+        return undefined;
+      });
+    }
+
+    it("after the 08P01 single-statement proof, runs the identical text on the simple protocol, READ ONLY", async () => {
+      useGenericPlanServer("08P01");
+      const res = await runReadOnly(SQL, [], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, true, res.error);
+      assert.deepEqual(res.data?.rows, [{ "QUERY PLAN": "Index Scan" }]);
+      assert.equal(seen[0]?.text, "BEGIN READ ONLY");
+      const runs = seen.filter((s) => s.text === SQL);
+      assert.equal(runs.length, 2);
+      // Proof first, on the extended protocol with nothing bound...
+      assert.equal(runs[0]?.queryMode, "extended");
+      assert.deepEqual(runs[0]?.values, []);
+      // ...then the same string with no values and no forced protocol: simple.
+      assert.equal(runs[1]?.queryMode, undefined);
+      assert.equal(runs[1]?.values, undefined);
+      // The aborted savepoint is cleared between the two, and the transaction
+      // is rolled back, never committed.
+      const t = texts();
+      const between = t.slice(seen.indexOf(runs[0] as SeenStatement) + 1, seen.indexOf(runs[1] as SeenStatement));
+      assert.deepEqual(between, ["ROLLBACK TO SAVEPOINT __pgmcp_sp", "RELEASE SAVEPOINT __pgmcp_sp"]);
+      assert.ok(t.includes("ROLLBACK"));
+      assert.ok(!t.includes("COMMIT"));
+    });
+
+    it("does not reach the simple protocol on any other failure (a multi-statement 42601)", async () => {
+      useGenericPlanServer("42601");
+      const res = await runReadOnly(SQL, [], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /\(code: 42601\)/);
+      assert.equal(seen.filter((s) => s.text === SQL).length, 1);
+    });
+
+    it("returns the extended-protocol result when it plans (no placeholders), with no second run", async () => {
+      useGenericPlanServer(undefined);
+      const res = await runReadOnly(SQL, [], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, true, res.error);
+      assert.equal(seen.filter((s) => s.text === SQL).length, 1);
+      assert.ok(texts().includes("RELEASE SAVEPOINT __pgmcp_sp"));
+    });
+
+    it("is off by default: the 08P01 is the answer", async () => {
+      useGenericPlanServer("08P01");
+      const res = await runReadOnly(SQL);
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /\(code: 08P01\)/);
+      assert.equal(seen.filter((s) => s.text === SQL).length, 1);
+    });
+
+    it("never applies when params are bound: a count mismatch there is the caller's", async () => {
+      useGenericPlanServer("08P01");
+      const res = await runReadOnly(SQL, [1, 2], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /\(code: 08P01\)/);
+      assert.equal(seen.filter((s) => s.text === SQL).length, 1);
+    });
+
+    it("still refuses a write statement before connecting", async () => {
+      useGenericPlanServer("08P01");
+      const res = await runReadOnly("COMMIT", [], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, false);
+      assert.equal(seen.length, 0);
+    });
+  });
+});
+
+describe("shareShutdown", () => {
+  it("runs once, and every caller waits for that run to finish", async () => {
+    let runs = 0;
+    let finished = false;
+    const cleanup = shareShutdown(async () => {
+      runs++;
+      await new Promise((r) => setTimeout(r, 50));
+      finished = true;
+    });
+    // First trigger (SIGTERM), then a second (stdin 'end') while it is in flight.
+    const first = cleanup();
+    const second = cleanup();
+    await second;
+    assert.equal(finished, true, "the second trigger resolved before the shutdown finished");
+    await first;
+    await cleanup();
+    assert.equal(runs, 1);
+  });
+
+  it("swallows a failing shutdown so the exit still happens", async () => {
+    const cleanup = shareShutdown(async () => {
+      throw new Error("pool.end failed");
+    });
+    await cleanup();
+    await cleanup();
   });
 });
