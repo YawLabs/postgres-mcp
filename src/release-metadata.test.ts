@@ -117,6 +117,24 @@ describe("release.sh MCP Registry calls", () => {
     assert.ok(releaseSh.includes("A 403 on publish is the registry refusing the io.github.YawLabs namespace"));
   });
 
+  // The registry token is first used at step 7, after npm and GitHub are
+  // public, and the registry refuses anything but a personal access token. Its
+  // kind is checked in pre-flight, before step 1, so a gho_ token cannot strand
+  // a half-done release the way it stranded v0.15.0.
+  it("checks the registry token is a ghp_ / github_pat_ PAT before step 1", () => {
+    const check = releaseSh.indexOf("ghp_* | github_pat_*) ;;");
+    assert.ok(check > 0, "release.sh: no PAT-kind check on the registry token");
+    assert.ok(check < releaseSh.indexOf('\nstep 1 "'), "the PAT-kind check must run before step 1");
+  });
+
+  // The tag goes on the commit whose parent was checked, not on a second read
+  // of HEAD that a concurrent commit could have moved.
+  it("tags the HEAD it checked, reading HEAD once after the bump commit", () => {
+    assert.match(releaseSh, /RELEASE_SHA="\$BUMP_SHA"/);
+    assert.match(releaseSh, /RELEASE_SHA="\$TESTED_HEAD"/);
+    assert.doesNotMatch(releaseSh, /^RELEASE_SHA=\$\(git rev-parse HEAD\)$/m);
+  });
+
   // The first mcp_bounded call sets the limit up; a flag inherited from the
   // environment must not stand in for that.
   it("sets the time limit up itself, whatever the environment carries", () => {

@@ -7,6 +7,7 @@ import {
   runInternal,
   type SharedRunnerResult,
   TERMINATE_OWN_BACKEND_SQL,
+  UNBOUND_PLACEHOLDER_PROOF,
   withSharedClient,
 } from "../api.js";
 import { assertReadOnlyStatement, GuardError } from "../sql-guard.js";
@@ -982,21 +983,6 @@ export interface ExplainOutcome {
 }
 
 /**
- * SQLSTATE 08P01 (protocol_violation), compared against the runner's structured
- * `code` -- never searched for in the formatted error text. That text leads
- * with the server's message, which echoes identifiers out of the statement, so
- * `SELECT 1 FROM "(code: 08P01)"` fails with 42P01 and a message containing
- * the very fragment a text match would look for.
- *
- * Reached only from the BIND step of the extended protocol -- "bind message
- * supplies 0 parameters, but prepared statement requires 1". Bind is the LAST
- * step, so seeing it proves PARSE already succeeded, and parse is where postgres
- * rejects a multi-statement string. It is therefore positive evidence that the
- * text is a SINGLE statement carrying `$n` placeholders.
- */
-const BIND_COUNT_MISMATCH = "08P01";
-
-/**
  * Reject a statement that packs more than one command into one string, before
  * any of it reaches the server on a protocol that would run them all.
  *
@@ -1022,7 +1008,7 @@ const BIND_COUNT_MISMATCH = "08P01";
  * used ONCE per statement purely to have postgres answer "is this one command?",
  * and the statement then runs on the protocol GENERIC_PLAN needs.
  *
- * Any error that is NOT the bind-count mismatch rejects the statement. That
+ * Any error outside UNBOUND_PLACEHOLDER_PROOF rejects the statement. That
  * covers 42601 multi-command without matching on message TEXT (which postgres
  * localizes via lc_messages), and it costs nothing when the statement is merely
  * malformed: such a statement could not have been planned either way, and the
@@ -1053,9 +1039,15 @@ export async function assertSingleStatement(
     return { ok: true, cost, plan };
   }
 
-  if (probe.code === BIND_COUNT_MISMATCH) {
-    // Single statement, placeholders unbound. Safe to plan on the simple
-    // protocol, which is the only one GENERIC_PLAN can use.
+  // Compared against the runner's structured `code`, never the formatted error
+  // text: that text echoes identifiers out of the statement, so
+  // `SELECT 1 FROM "(code: 08P01)"` fails with 42P01 and a message containing
+  // the very fragment a text match would look for.
+  if (probe.code !== undefined && UNBOUND_PLACEHOLDER_PROOF.has(probe.code)) {
+    // Single statement, placeholders unbound (08P01 at BIND, or 42P18 for a
+    // placeholder with no inferable type: see UNBOUND_PLACEHOLDER_PROOF in
+    // api.ts). Safe to plan on the simple protocol, which is the only one
+    // GENERIC_PLAN can use.
     return { ok: true };
   }
   return { ok: false, error: probe.error };

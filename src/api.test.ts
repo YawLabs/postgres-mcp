@@ -1349,6 +1349,17 @@ describe("user-SQL runners statement sequence (recording fake client)", () => {
       assert.ok(!t.includes("COMMIT"));
     });
 
+    it("takes a 42P18 (a placeholder with no inferable type) as the same proof", async () => {
+      useGenericPlanServer("42P18");
+      const res = await runReadOnly(SQL, [], {}, { planUnboundPlaceholders: true });
+      assert.equal(res.ok, true, res.error);
+      const runs = seen.filter((s) => s.text === SQL);
+      assert.equal(runs.length, 2);
+      assert.equal(runs[0]?.queryMode, "extended");
+      assert.equal(runs[1]?.queryMode, undefined);
+      assert.ok(!texts().includes("COMMIT"));
+    });
+
     it("does not reach the simple protocol on any other failure (a multi-statement 42601)", async () => {
       useGenericPlanServer("42601");
       const res = await runReadOnly(SQL, [], {}, { planUnboundPlaceholders: true });

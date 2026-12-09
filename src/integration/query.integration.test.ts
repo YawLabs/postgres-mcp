@@ -910,6 +910,21 @@ describe("integration: query / explain / health / top_queries", { skip: !integra
       assert.doesNotMatch(res.data?.plan ?? "", /One-Time Filter: false/);
     });
 
+    // `$2 IS NULL` gives the extended protocol nothing to infer $2's type from,
+    // so it fails PARSE analysis with 42P18 instead of 08P01 at BIND.
+    it("generic_plan plans a placeholder with no inferable type (PostgreSQL 16+)", async (t) => {
+      if ((await probeServerVersionNum()) < 160_000) {
+        t.skip("GENERIC_PLAN needs PostgreSQL 16+");
+        return;
+      }
+      const res = (await pgExplain.handler({
+        sql: `SELECT * FROM ${FIXTURE_SCHEMA}.posts WHERE user_id = $1 OR $2 IS NULL`,
+        generic_plan: true,
+      })) as { ok: boolean; error?: string; data?: { plan: string } };
+      assert.equal(res.ok, true, res.error);
+      assert.match(res.data?.plan ?? "", /Scan/);
+    });
+
     // The simple protocol runs stacked statements; the single-statement proof
     // before it is what keeps a COMMIT from ending the READ ONLY transaction.
     it("generic_plan still refuses stacked statements", async (t) => {

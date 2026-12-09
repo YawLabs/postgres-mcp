@@ -1589,6 +1589,21 @@ describe("pg_explain generic_plan reaches the planner with its placeholders unbo
     });
   });
 
+  it("plans a placeholder with no inferable type (42P18) the same way", async () => {
+    // `$2 IS NULL` or a numbering gap fails PARSE analysis with 42P18 on the
+    // extended protocol, after the multi-command check (measured on 19.0).
+    await withGenericPlanServer("42P18", async (seen) => {
+      const result = (await pgExplain.handler({ sql: "SELECT * FROM t WHERE id = $2", generic_plan: true })) as {
+        ok: boolean;
+        error?: string;
+      };
+      assert.equal(result.ok, true, result.error);
+      const runs = seen.filter((s) => s.text === "EXPLAIN (GENERIC_PLAN) SELECT * FROM t WHERE id = $2");
+      assert.equal(runs.length, 2, JSON.stringify(seen));
+      assert.equal(runs[1]?.queryMode, undefined);
+    });
+  });
+
   it("surfaces a multi-statement refusal and never sends the text on the simple protocol", async () => {
     await withGenericPlanServer("42601", async (seen) => {
       const result = (await pgExplain.handler({ sql: `${SQL}; SELECT 1`, generic_plan: true })) as {
