@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`release.sh` lets only a classic PAT (`ghp_`) through the MCP Registry pre-flight**, as every YawLabs release script
+  now does: a fine-grained `github_pat_` logs in but cannot be relied on to read the org roles the
+  `io.github.YawLabs/*` grant needs. A classic `ghp_` with `read:org` published 0.15.1.
+- **The pinned `mcp-publisher` moves from 1.7.9 to 1.8.23**, the publisher verified against the registry's
+  2026-12-06 GitHub-auth change, with the six sha256 sums from its `registry_1.8.23_checksums.txt`.
+
 ## [0.15.1] - 2026-12-09
 
 ### Fixed

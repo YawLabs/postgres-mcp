@@ -121,8 +121,9 @@ describe("release.sh MCP Registry calls", () => {
   // public, and the registry refuses anything but a personal access token. Its
   // kind is checked in pre-flight, before step 1, so a gho_ token cannot strand
   // a half-done release the way it stranded v0.15.0.
-  it("checks the registry token is a ghp_ / github_pat_ PAT before step 1", () => {
-    const check = releaseSh.indexOf("ghp_* | github_pat_*) ;;");
+  it("checks the registry token is a classic ghp_ PAT before step 1", () => {
+    const check = releaseSh.indexOf("    ghp_*) ;;");
+    assert.ok(!releaseSh.includes("github_pat_*)"), "a fine-grained github_pat_ must not pass the pre-flight");
     assert.ok(check > 0, "release.sh: no PAT-kind check on the registry token");
     assert.ok(check < releaseSh.indexOf('\nstep 1 "'), "the PAT-kind check must run before step 1");
   });

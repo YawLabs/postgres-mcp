@@ -18,7 +18,7 @@
 #     2FA-bound web session and the next publish EOTPs on a WebAuthn challenge.
 #   - gh CLI authenticated (or GITHUB_TOKEN set)
 #   - with server.json: MCP_REGISTRY_TOKEN (or, unset, gh's own token) must be a
-#     personal access token (ghp_ / github_pat_) with read:org from a YawLabs
+#     classic personal access token (ghp_) with read:org from a YawLabs
 #     org Owner -- the MCP Registry refuses gh's gho_ OAuth token, and
 #     pre-flight stops on any other kind before step 1
 #   - jq (server.json is rewritten and read with it)
@@ -383,16 +383,20 @@ if [ -f server.json ]; then
   # tokens -- "Use a personal access token that starts with ghp_ or
   # github_pat_" -- and refuses the gho_ OAuth token `gh auth login` stores, so
   # the gh fallback step 7 uses when MCP_REGISTRY_TOKEN is unset cannot work.
-  # Check the kind here, before step 1. Validity and the YawLabs Owner role are
-  # still only known at login.
+  # Only a classic PAT (ghp_) is let through: a fine-grained github_pat_ logs
+  # in, but cannot be relied on to read the org roles the io.github.YawLabs/*
+  # grant needs (unmeasured; the same rule every YawLabs release.sh uses, after
+  # tailscale-mcp's registry_token_accepted). A classic ghp_ with read:org
+  # published 0.15.1. Check the kind here, before step 1. Validity and the
+  # YawLabs Owner role are still only known at login.
   PREFLIGHT_REGISTRY_TOKEN="${MCP_REGISTRY_TOKEN:-$(gh auth token 2>/dev/null || true)}"
   case "$PREFLIGHT_REGISTRY_TOKEN" in
-    ghp_* | github_pat_*) ;;
+    ghp_*) ;;
     *)
       if [ -n "${MCP_REGISTRY_TOKEN:-}" ]; then
-        fail "MCP_REGISTRY_TOKEN is not a GitHub personal access token (it should start with ghp_ or github_pat_) -- the MCP Registry refuses any other kind at step 7, after npm and GitHub are already public. Nothing was changed."
+        fail "MCP_REGISTRY_TOKEN is not a classic GitHub personal access token (it should start with ghp_: the MCP Registry refuses gho_ and other kinds, and a fine-grained github_pat_ cannot be relied on for the io.github.YawLabs namespace) -- step 7 would fail, after npm and GitHub are already public. Nothing was changed."
       fi
-      fail "MCP_REGISTRY_TOKEN is unset, and the gh CLI token step 7 would fall back on is not a personal access token (the MCP Registry accepts only ghp_ or github_pat_, and refuses gh's gho_ OAuth token) -- step 7 would fail after npm and GitHub are already public. Set MCP_REGISTRY_TOKEN to a PAT with read:org from a YawLabs org Owner and re-run. Nothing was changed."
+      fail "MCP_REGISTRY_TOKEN is unset, and the gh CLI token step 7 would fall back on is not a classic personal access token (the MCP Registry refuses gh's gho_ OAuth token) -- step 7 would fail after npm and GitHub are already public. Set MCP_REGISTRY_TOKEN to a classic PAT (ghp_) with read:org from a YawLabs org Owner and re-run. Nothing was changed."
       ;;
   esac
   unset PREFLIGHT_REGISTRY_TOKEN
@@ -1156,29 +1160,32 @@ else
   # mcp-publisher, pinned to one release and checked against that release's
   # sha256 before it ever runs. It used to come from releases/latest with no
   # checksum: the release took whatever upstream had published that hour, and
-  # a swapped asset would have run with the registry token. 1.7.9 is the
-  # binary cached in ~/.local/bin on the release machine (built 2026-05-12),
-  # which this step reuses whenever it is there, so it is the one that
-  # published v0.14.1 and the releases before it. The hashes are the release's own
-  # registry_1.7.9_checksums.txt, which agree with the asset digests GitHub
-  # reports (gh api repos/modelcontextprotocol/registry/releases/tags/v1.7.9).
+  # a swapped asset would have run with the registry token. Pinned at 1.8.23
+  # on 2026-12-09: the MCP Registry tightened GitHub auth on 2026-12-06
+  # (GHSA-gffq-g4jm-4rph, registry v1.8.22), and 1.8.23 is the publisher
+  # verified against it (it published ctxlint 0.31.0). The previous pin,
+  # 1.7.9, predates that change. The hashes are the release's own
+  # registry_1.8.23_checksums.txt, which agree with the asset digests GitHub
+  # reports (gh api repos/modelcontextprotocol/registry/releases/tags/v1.8.23).
+  # The default cache below is replaced whenever it reports any other version,
+  # so an older cached binary is never reused after a bump.
   # To move the pin, take all six from the new release's checksums file. The
   # OS/arch detection handles Linux, macOS, and Git Bash on Windows (MINGW/MSYS
   # uname -s starts with "mingw" / "msys").
-  MCP_PUBLISHER_VERSION="1.7.9"
+  MCP_PUBLISHER_VERSION="1.8.23"
   mcp_publisher_sha256() {
     case "$1" in
-      darwin_amd64)  echo 8250b61c7530960fbb54f99daa91001004e365c604cb305b13fc072ea3f5cca9 ;;
-      darwin_arm64)  echo 5925c8d2c942b2a0330b979530b5d70284c3bdb03850a3cd1032685b80ddc2e3 ;;
-      linux_amd64)   echo ab128162b0616090b47cf245afe0a23f3ef08936fdce19074f5ba0a4469281ac ;;
-      linux_arm64)   echo 04f5199b3deef8e6fc4d6ed98c56a74f799def53edca3fe6d4862ecd4397c172 ;;
-      windows_amd64) echo aa7c3e014a38b427171b5c6d2c034551daa6fd822ce4a00d1dee2dbf7a21c118 ;;
-      windows_arm64) echo 10cc090b0727ea088dd5543ae6736f885fb9705176cd2d14314c3fcaa2acbe7e ;;
+      darwin_amd64)  echo 6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734 ;;
+      darwin_arm64)  echo 8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00 ;;
+      linux_amd64)   echo d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c ;;
+      linux_arm64)   echo e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8 ;;
+      windows_amd64) echo 69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc ;;
+      windows_arm64) echo fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6 ;;
       *) return 1 ;;
     esac
   }
   # The version line a pinned binary prints: "<date> <time> mcp-publisher
-  # 1.7.9 (commit: ...)". Empty when it prints nothing or will not run.
+  # 1.8.23 (commit: ...)". Empty when it prints nothing or will not run.
   mcp_publisher_version_line() {
     "$1" --version 2>&1 | grep -m1 -o "mcp-publisher [0-9][0-9.]* " || true
   }
@@ -1252,7 +1259,7 @@ else
   # write:org and admin:org). It enforces the grant only at publish: a token
   # that cannot read the roles still logs in, and the publish gets a 403.
   # Fall back to gh CLI's token if MCP_REGISTRY_TOKEN is unset. The registry
-  # accepts only a personal access token (ghp_ / github_pat_), so the fallback
+  # accepts only a personal access token, and pre-flight lets only a classic ghp_ one through, so the fallback
   # works only when gh itself holds one (GH_TOKEN / GITHUB_TOKEN set to a PAT,
   # or a PAT stored with `gh auth login --with-token`);
   # gh's own gho_ OAuth token is refused, and pre-flight stops on it before
@@ -1265,7 +1272,7 @@ else
     TOKEN_SOURCE="gh-cli"
   fi
   if [ -z "${MCP_REGISTRY_TOKEN:-}" ]; then
-    fail "MCP_REGISTRY_TOKEN unset and 'gh auth token' returned nothing -- set MCP_REGISTRY_TOKEN to a GitHub PAT (ghp_ / github_pat_) with read:org from a YawLabs org Owner and re-run."
+    fail "MCP_REGISTRY_TOKEN unset and 'gh auth token' returned nothing -- set MCP_REGISTRY_TOKEN to a classic GitHub PAT (ghp_) with read:org from a YawLabs org Owner and re-run."
   fi
   # stdout stays quiet; stderr passes through so mcp-publisher's own
   # diagnostic isn't hidden behind the generic fail message.
@@ -1361,8 +1368,8 @@ else
     fi
     # The not-found shape counts only when the validator's own "version '<v>'"
     # names this version. A bare version match is not enough: the registry's
-    # publisher after v1.8.1 (registry main) prints "Publishing <name>@<v> to"
-    # before any error, and this script downloads the latest release, so a
+    # publisher after v1.8.1 (including the pinned 1.8.23) prints
+    # "Publishing <name>@<v> to" before any error, so a
     # missing-package 404 would then buy all the waits.
     if ! { { grep -qE 'not found \(status: *[0-9]+\)' "$MCP_PUBLISH_LOG" && grep -qF "version '${VERSION}'" "$MCP_PUBLISH_LOG"; } \
         || grep -qE 'Likely transient, retry later|failed to fetch package metadata from NPM' "$MCP_PUBLISH_LOG" \
