@@ -807,10 +807,9 @@ async function runUserQueryBounded(
         queryMode: "extended",
       } as UserQueryConfig);
     } catch (directErr) {
-      if (!unbound || sqlState(directErr) !== BIND_COUNT_MISMATCH) throw directErr;
-      // 08P01 comes from BIND, the last step, so PARSE accepted the text: it
-      // is ONE statement (a multi-command string fails PARSE with 42601) whose
-      // `$n` placeholders have no values. That proof is what makes the simple
+      if (!unbound || !UNBOUND_PLACEHOLDER_PROOF.has(sqlState(directErr) ?? "")) throw directErr;
+      // Either code proves the text is ONE statement whose `$n` placeholders
+      // have no values (see UNBOUND_PLACEHOLDER_PROOF). That proof is what makes the simple
       // protocol safe here -- it would otherwise run stacked statements, and a
       // `COMMIT` among them would end the READ ONLY transaction. The text sent
       // below is the identical string the proof was made on, and it is never
@@ -832,13 +831,24 @@ async function runUserQueryBounded(
 }
 
 /**
- * SQLSTATE 08P01 (protocol_violation). On the extended protocol with no values
- * it comes from BIND -- "bind message supplies 0 parameters, but prepared
- * statement requires 1" -- and so proves PARSE succeeded: the text is a single
- * statement. tools/index-advisor.ts:assertSingleStatement relies on the same
- * proof.
+ * The SQLSTATEs that prove an extended-protocol run with no values failed on a
+ * SINGLE statement whose `$n` placeholders are unbound. postgres checks for a
+ * multi-command string (42601, "cannot insert multiple commands into a prepared
+ * statement") in exec_parse_message right after parsing, before anything below
+ * can be raised, so reaching either one means that check passed:
+ *
+ * - 08P01 (protocol_violation) comes from BIND, the last step -- "bind message
+ *   supplies 0 parameters, but prepared statement requires 1".
+ * - 42P18 (indeterminate_datatype) comes from parse analysis, when a placeholder
+ *   has no type to infer: `$2 IS NULL`, or a numbering gap (`oid = $2` with no
+ *   `$1`). The simple protocol plans such text under GENERIC_PLAN (measured on
+ *   PostgreSQL 19.0), so it needs the same path.
+ *
+ * Compared against the structured `code`, never the message text, which echoes
+ * identifiers out of the statement. tools/index-advisor.ts:assertSingleStatement
+ * relies on the same proof.
  */
-const BIND_COUNT_MISMATCH = "08P01";
+export const UNBOUND_PLACEHOLDER_PROOF: ReadonlySet<string> = new Set(["08P01", "42P18"]);
 
 /**
  * One audit line for one agent statement (no-op unless POSTGRES_AUDIT_LOG /
@@ -1584,10 +1594,12 @@ async function runUserSqlInTransaction(
 export interface RunUserSqlOptions {
   /**
    * The SQL is an `EXPLAIN (GENERIC_PLAN)` whose `$n` placeholders are left
-   * unbound on purpose. The extended protocol cannot run that (its BIND step
-   * refuses a parameter-count mismatch, 08P01) and binding dummy values would
-   * change the plan. With this set and no params, the 08P01 from the usual
-   * extended-protocol run is taken as proof the text is a single statement,
+   * unbound on purpose. The extended protocol cannot run that (BIND refuses a
+   * parameter-count mismatch, 08P01; parse analysis refuses a placeholder with
+   * no inferable type, 42P18) and binding dummy values would change the plan.
+   * With this set and no params, either failure from the usual extended-protocol
+   * run is taken as proof the text is a single statement (see
+   * UNBOUND_PLACEHOLDER_PROOF),
    * and the identical text is then run on the simple protocol in the same
    * READ ONLY transaction, under the same statement checks, deadline and
    * byte cap. Any other failure is returned as it is.

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`pg_explain` with `generic_plan`, and `pg_index_advisor`, plan statements whose placeholder has no inferable
+  type.** A placeholder used only as `$2 IS NULL`, or a numbering gap (`WHERE oid = $2` with no `$1`), fails the
+  extended protocol's parse analysis with 42P18 instead of the 08P01 bind-count error 0.15.0 handled, so it came back
+  as a raw error. 42P18 is now taken as the same single-statement proof: postgres refuses a multi-command string with
+  42601 before parse analysis runs (measured on 19.0), so a stacked payload is still refused.
+- **`release.sh` tags exactly the commit it checked.** After the bump commit HEAD is read once, its parent checked
+  against the tested commit, and that same value tagged; 0.15.0 read HEAD a second time for the tag.
+- **`release.sh` checks the MCP Registry token in pre-flight.** The registry now accepts only personal access tokens
+  (`ghp_` / `github_pat_`) and refuses the `gho_` token `gh auth login` stores, which step 7 fell back on -- so 0.15.0
+  reached npm and GitHub and then stopped at the registry. A token of the wrong kind now stops the release before
+  step 1.
+
 ## [0.15.0] - 2026-12-08
 
 ### Changed

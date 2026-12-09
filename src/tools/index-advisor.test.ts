@@ -732,6 +732,19 @@ describe("assertSingleStatement: the stacked-query guard", () => {
     assert.equal(out.cost, undefined, "nothing was planned, so the caller has to run the real EXPLAIN");
   });
 
+  it("(b2) treats a 42P18 indeterminate placeholder type as proof of a single statement", async () => {
+    // Parse analysis raises 42P18 for `$2 IS NULL` or a numbering gap, and it
+    // runs after postgres's multi-command check (measured on 19.0: the same
+    // text with `; SELECT 1` appended fails 42601 instead).
+    const { run } = fakeRunner(failure("could not determine data type of parameter $2", "42P18"));
+    const out = await assertSingleStatement(
+      run,
+      "EXPLAIN (FORMAT JSON, VERBOSE, GENERIC_PLAN) SELECT * FROM t WHERE a = $1 OR $2 IS NULL",
+    );
+    assert.equal(out.ok, true, "a statement with an untyped placeholder must be cleared, not rejected");
+    assert.equal(out.cost, undefined);
+  });
+
   it("(c) rejects a 42601 multi-command string", async () => {
     const { run } = fakeRunner(failure("cannot insert multiple commands into a prepared statement", "42601"));
     const out = await assertSingleStatement(run, "EXPLAIN (FORMAT JSON) SELECT 1; DROP TABLE users;");
@@ -740,7 +753,7 @@ describe("assertSingleStatement: the stacked-query guard", () => {
   });
 
   it("rejects any other error rather than assuming it is safe", async () => {
-    // The guard is allow-list shaped: only 08P01 clears a statement it could
+    // The guard is allow-list shaped: only 08P01 and 42P18 clear a statement it could
     // not plan. Anything else -- a syntax error, a permission denial, a
     // SQLSTATE this code has never seen -- must not fall through to the simple
     // protocol.

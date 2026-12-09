@@ -585,7 +585,8 @@ export const explainTools = [
       // ALLOW_WRITES, read-only is fine: reads work, writes fail with 25006.
       //
       // GENERIC_PLAN (never with analyze or params, both refused above) leaves
-      // `$n` unbound, which the extended protocol refuses at BIND (08P01).
+      // `$n` unbound, which the extended protocol refuses (08P01 at BIND, or
+      // 42P18 for a placeholder with no inferable type).
       // planUnboundPlaceholders takes that refusal as proof the text is one
       // statement and plans the same text on the simple protocol, still READ
       // ONLY; see RunUserSqlOptions in api.ts.

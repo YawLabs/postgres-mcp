@@ -17,6 +17,10 @@
 #     `npm login --auth-type=web` -- it OVERWRITES the automation token with a
 #     2FA-bound web session and the next publish EOTPs on a WebAuthn challenge.
 #   - gh CLI authenticated (or GITHUB_TOKEN set)
+#   - with server.json: MCP_REGISTRY_TOKEN (or, unset, gh's own token) must be a
+#     personal access token (ghp_ / github_pat_) with read:org from a YawLabs
+#     org Owner -- the MCP Registry refuses gh's gho_ OAuth token, and
+#     pre-flight stops on any other kind before step 1
 #   - jq (server.json is rewritten and read with it)
 #
 # Reading the result:
@@ -373,6 +377,25 @@ command -v gh >/dev/null   || fail "gh not installed -- step 6 (GitHub release) 
 gh auth token >/dev/null 2>&1 || fail "gh is not authenticated -- run 'gh auth login' (or set GITHUB_TOKEN) and re-run"
 if [ -f server.json ]; then
   command -v jq >/dev/null || fail "jq not installed -- step 3 syncs server.json with it"
+  # The MCP Registry token is first used in step 7, after npm and the GitHub
+  # release are public, so a token it refuses strands a half-done release (it
+  # did on v0.15.0). The registry's token exchange accepts only personal access
+  # tokens -- "Use a personal access token that starts with ghp_ or
+  # github_pat_" -- and refuses the gho_ OAuth token `gh auth login` stores, so
+  # the gh fallback step 7 uses when MCP_REGISTRY_TOKEN is unset cannot work.
+  # Check the kind here, before step 1. Validity and the YawLabs Owner role are
+  # still only known at login.
+  PREFLIGHT_REGISTRY_TOKEN="${MCP_REGISTRY_TOKEN:-$(gh auth token 2>/dev/null || true)}"
+  case "$PREFLIGHT_REGISTRY_TOKEN" in
+    ghp_* | github_pat_*) ;;
+    *)
+      if [ -n "${MCP_REGISTRY_TOKEN:-}" ]; then
+        fail "MCP_REGISTRY_TOKEN is not a GitHub personal access token (it should start with ghp_ or github_pat_) -- the MCP Registry refuses any other kind at step 7, after npm and GitHub are already public. Nothing was changed."
+      fi
+      fail "MCP_REGISTRY_TOKEN is unset, and the gh CLI token step 7 would fall back on is not a personal access token (the MCP Registry accepts only ghp_ or github_pat_, and refuses gh's gho_ OAuth token) -- step 7 would fail after npm and GitHub are already public. Set MCP_REGISTRY_TOKEN to a PAT with read:org from a YawLabs org Owner and re-run. Nothing was changed."
+      ;;
+  esac
+  unset PREFLIGHT_REGISTRY_TOKEN
 fi
 
 # ---- oam floor: drift and staleness ----
@@ -695,15 +718,19 @@ if [ -n "$(git status --porcelain $BUMP_FILES 2>/dev/null)" ]; then
   git commit -m "v${VERSION}" -- $BUMP_FILES || fail "git commit of the version bump failed -- nothing was tagged or published"
   info "Committed version bump"
   # Close the gap between assert_tested_head and the commit: the tag must land
-  # on the tested commit's direct child, never on someone else's commit.
-  [ "$(git rev-parse HEAD^ 2>/dev/null)" = "$TESTED_HEAD" ] \
-    || fail "The bump commit's parent is not the tested commit ${TESTED_HEAD} -- another session committed to '$RELEASE_BRANCH' in between. The bump commit exists locally; nothing was tagged or pushed. Review git log --oneline ${TESTED_HEAD}..HEAD and re-run."
+  # on the tested commit's direct child, never on someone else's commit. HEAD
+  # is read ONCE and that value is what gets checked AND tagged -- a second
+  # read could pick up a commit that landed in between.
+  BUMP_SHA=$(git rev-parse HEAD) || fail "Could not read HEAD after the bump commit -- nothing was tagged or pushed"
+  [ "$(git rev-parse "${BUMP_SHA}^" 2>/dev/null)" = "$TESTED_HEAD" ] \
+    || fail "The commit at HEAD (${BUMP_SHA}) is not the bump commit on top of the tested commit ${TESTED_HEAD} -- another session committed to '$RELEASE_BRANCH' around the bump. The bump commit exists locally; nothing was tagged or pushed. Review git log --oneline ${TESTED_HEAD}..HEAD and re-run."
+  RELEASE_SHA="$BUMP_SHA"
 else
   info "Nothing to commit"
   assert_tested_head "before tagging"
+  # The tested commit itself, not a fresh read of HEAD (see above).
+  RELEASE_SHA="$TESTED_HEAD"
 fi
-
-RELEASE_SHA=$(git rev-parse HEAD)
 if git tag -l "v${VERSION}" | grep -q "v${VERSION}"; then
   # Re-entrancy guard. A run that dies between `git tag` and `git push`
   # leaves the tag behind; the operator then fetches and rebases or resets --
@@ -1224,8 +1251,12 @@ else
   # to a YawLabs org Owner (read:org lets it read them; so do repo, user,
   # write:org and admin:org). It enforces the grant only at publish: a token
   # that cannot read the roles still logs in, and the publish gets a 403.
-  # Fall back to gh CLI's session token if MCP_REGISTRY_TOKEN is unset --
-  # gh auth login (admin:org or read:org scope) covers the namespace claim.
+  # Fall back to gh CLI's token if MCP_REGISTRY_TOKEN is unset. The registry
+  # accepts only a personal access token (ghp_ / github_pat_), so the fallback
+  # works only when gh itself holds one (GH_TOKEN / GITHUB_TOKEN set to a PAT,
+  # or a PAT stored with `gh auth login --with-token`);
+  # gh's own gho_ OAuth token is refused, and pre-flight stops on it before
+  # step 1 rather than here.
   # Track which source supplied the token so a login failure names the thing
   # the operator actually controls instead of an env var they never set.
   TOKEN_SOURCE="env"
@@ -1234,13 +1265,13 @@ else
     TOKEN_SOURCE="gh-cli"
   fi
   if [ -z "${MCP_REGISTRY_TOKEN:-}" ]; then
-    fail "MCP_REGISTRY_TOKEN unset and 'gh auth token' returned nothing -- set a GitHub PAT with read:org for YawLabs, or 'gh auth login' first (or run '$MP login github' once interactively to cache the session)."
+    fail "MCP_REGISTRY_TOKEN unset and 'gh auth token' returned nothing -- set MCP_REGISTRY_TOKEN to a GitHub PAT (ghp_ / github_pat_) with read:org from a YawLabs org Owner and re-run."
   fi
   # stdout stays quiet; stderr passes through so mcp-publisher's own
   # diagnostic isn't hidden behind the generic fail message.
   if ! mcp_bounded "$MP" login github -token "$MCP_REGISTRY_TOKEN" >/dev/null; then
     if [ "$TOKEN_SOURCE" = "gh-cli" ]; then
-      mcp_login_fail "mcp-publisher login failed using the gh CLI session token (MCP_REGISTRY_TOKEN was unset) -- its output is above. A 401 there is the registry refusing the token exchange: most often that token is invalid or expired ('gh auth login' renews it), though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
+      mcp_login_fail "mcp-publisher login failed using the gh CLI session token (MCP_REGISTRY_TOKEN was unset) -- its output is above. A 401 there is the registry refusing the token exchange: most often that PAT is invalid or expired (renew it, or set MCP_REGISTRY_TOKEN to a fresh one), though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
     else
       mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: most often MCP_REGISTRY_TOKEN is invalid or expired, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
     fi
