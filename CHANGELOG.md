@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor moves from 0.22.0 to 0.23.1, so the `postgres-mcp` launcher no longer runs the server on an older
+  oam.** Verified on oam 0.23.1 with a local PostgreSQL 19.0: an MCP handshake (23 tools) and a `pg_readonly` query
+  answered identically in four modes -- `node dist/index.js`, `POSTGRES_MCP_RUNTIME=oam` through the launcher,
+  `POSTGRES_MCP_SANDBOX=1` through the launcher, and the launcher hosted by `oam run` -- and the real-oam sandbox
+  integration lane passes (handshake + `select 1` under `--permission`, the pinned port admitted, the adjacent port
+  refused with `ERR_ACCESS_DENIED`). A sandboxed `pg_readonly` over `postgres://[::1]:5432` still connects through the
+  `::1:5432` grant. An `OAM_BIN` on 0.23.0 is named and passed over for the installed 0.23.1, and refused
+  (`RUNTIME=oam`, nothing else available) with the `oam self-update` remedy. The `NODE_OPTIONS` permission-flag
+  measurements behind the launcher's strip, the DNS measurement behind the sandbox docs, the IPv6 grant spelling, and
+  oam dropping `POSTGRES_MCP_SANDBOX` outside `--allow-env` were re-run on 0.23.1 and still hold.
+
 ### Fixed
 - **`pg_explain` with `generic_plan` works on statements that have `$n` placeholders, the only case it exists for.**
   The extended protocol refused them (`08P01 bind message supplies 0 parameters`). After the extended-protocol run
