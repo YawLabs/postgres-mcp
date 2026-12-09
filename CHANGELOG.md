@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-08
+
 ### Changed
 - **The oam floor moves from 0.22.0 to 0.23.1, so the `postgres-mcp` launcher no longer runs the server on an older
   oam.** Verified on oam 0.23.1 with a local PostgreSQL 19.0: an MCP handshake (23 tools) and a `pg_readonly` query
