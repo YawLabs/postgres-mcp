@@ -1501,8 +1501,8 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
       assert.equal(res.data?._warnings, undefined, "no warnings expected on a healthy standalone instance");
     });
 
-    // Populated-`_warnings` path. The handler's three sub-queries (slots,
-    // replicas, wal_position) only one of which has a privilege gate that
+    // Populated-`_warnings` path. The handler's four sub-queries (slots,
+    // replicas, wal_position, wal_receiver) only one of which has a privilege gate that
     // bites on a standalone cluster: on an instance with no slots / no
     // replicas, pg_replication_slots and pg_stat_replication return empty
     // rows even for non-pg_monitor roles. To force a real permission-

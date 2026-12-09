@@ -218,7 +218,7 @@ The bigger leverage is multi-tool reasoning. A few real workflows:
 | `pg_list_roles` | Database roles with login/superuser/createdb flags and group memberships. |
 | `pg_table_privileges` | Who has SELECT/INSERT/UPDATE/DELETE/etc. on a table or whole schema. |
 | `pg_table_bloat` | Tables with high dead-tuple ratios - VACUUM candidates. |
-| `pg_replication_status` | Replication slots, connected replicas, and current WAL position. |
+| `pg_replication_status` | Replication slots, connected replicas, current WAL position, and this server's WAL receiver (upstream status on a replica). |
 | `pg_advisor` | Rolled-up DBA lints in one call: sequence-exhaustion candidates (each sequence, ascending or descending, against the bound it is heading for, narrowed to the owning column's range when a `smallint` or `integer` column owns it -- the pre-PG10 SERIAL case; sequences the role cannot read are counted in `_warnings`), wraparound risk for both counters (per-database and per-table `age(relfrozenxid)` against `autovacuum_freeze_max_age`, and `mxid_age(relminmxid)` against `autovacuum_multixact_freeze_max_age` -- a lock-heavy workload can exhaust multixacts while xids look healthy; `triggered_by` says which), tables without a primary key, and (configurable) public tables with RLS disabled. The "what should I be looking at?" starting point. |
 | `pg_kill` | Cancel a running query or terminate a backend connection. Requires `ALLOW_WRITES=1`. |
 

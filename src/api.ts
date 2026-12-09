@@ -629,8 +629,15 @@ function refusesTransactionBlock(message: string, sql: string | undefined): bool
  * `sql`, when given, is the statement that failed: it lets a read-only refusal
  * of CREATE INDEX CONCURRENTLY get the transaction-block explanation instead of
  * advice to set ALLOW_WRITES that cannot work.
+ *
+ * `readOnlyTransaction` is true when the failing statement ran inside this
+ * server's own `BEGIN READ ONLY` (runReadOnly). With ALLOW_WRITES set it
+ * decides what a 25006 means: there, the tool itself is read-only (pg_readonly
+ * stays so whatever the flag says); anywhere else, the read-only came from the
+ * server (a hot standby) or the role (default_transaction_read_only = on), and
+ * ALLOW_WRITES cannot lift either.
  */
-export function formatPgError(err: unknown, sql?: string): string {
+export function formatPgError(err: unknown, sql?: string, readOnlyTransaction = false): string {
   if (!(err instanceof Error)) return String(err);
   // This server's own refusals are already complete sentences.
   if (err instanceof GuardError) return err.message;
@@ -653,6 +660,13 @@ export function formatPgError(err: unknown, sql?: string): string {
   if (errObj.code === "25006") {
     if (refusesTransactionBlock(err.message, sql)) {
       return `Blocked by read-only mode, but ALLOW_WRITES=1 would not help: ${NO_TRANSACTION_BLOCK_HINT} Original error: ${err.message}`;
+    }
+    if (isWritesAllowed()) {
+      // Advice to set a flag that is already set sends the agent in a loop.
+      if (readOnlyTransaction) {
+        return `Write blocked: this call runs in a READ ONLY transaction whatever ALLOW_WRITES says (pg_readonly always does). Run the write through pg_query. Original error: ${err.message}`;
+      }
+      return `Write blocked: the server or the role forces read-only (a hot standby, or default_transaction_read_only = on for this role or database), so ALLOW_WRITES=1, which is already set, cannot help. Connect to the primary or use a role that may write. Original error: ${err.message}`;
     }
     return `Write blocked: this server is in read-only mode. Set ALLOW_WRITES=1 in the MCP server env to enable DML/DDL. Original error: ${err.message}`;
   }
@@ -708,12 +722,25 @@ function isNotCursorable(err: unknown): boolean {
  * directly. Those statements are not row-bounded (`... RETURNING` can return
  * any number of rows), so {@link StatementGuard}'s byte limit is what bounds
  * them, and it also covers a few very wide rows on the cursor path.
+ *
+ * A cursor only evaluates the rows it is asked for. That is the point on a
+ * read-only path, but a COMMITting caller must not commit a statement that ran
+ * part way (`SELECT my_write_fn(id) FROM big` would call the function for
+ * maxRows + 1 rows and commit those). `completeStatement` makes a truncated
+ * FETCH finish the statement server-side with `MOVE FORWARD ALL`, which
+ * evaluates every remaining row and ships none of them (measured: a nextval()
+ * over 5000 rows, FETCH 11 then MOVE, leaves last_value at 5000). The deadline
+ * covers it like any other statement in the guarded body.
+ *
+ * `planUnboundPlaceholders` is for EXPLAIN (GENERIC_PLAN) with no params: see
+ * {@link RunUserSqlOptions}.
  */
 async function runUserQueryBounded(
   client: pg.PoolClient,
   sql: string,
   params: unknown[],
   maxRows: number,
+  options: { completeStatement?: boolean; planUnboundPlaceholders?: boolean } = {},
 ): Promise<{ result: pg.QueryResult; viaCursor: boolean }> {
   await client.query("SAVEPOINT __pgmcp_sp");
   // Track where in the pipeline we are. If DECLARE itself fails the user SQL
@@ -731,6 +758,12 @@ async function runUserQueryBounded(
     } as UserQueryConfig);
     declareSucceeded = true;
     const fetched = await client.query(`FETCH ${maxRows + 1} FROM __pgmcp_cur`);
+    // A short FETCH already ran the statement to its end; only a full one
+    // leaves rows unevaluated. Not inside the CLOSE try below: a failure here
+    // is the statement's own failure and must abort the commit.
+    if (options.completeStatement && fetched.rows.length > maxRows) {
+      await client.query("MOVE FORWARD ALL IN __pgmcp_cur");
+    }
     try {
       await client.query("CLOSE __pgmcp_cur");
     } catch {
@@ -760,17 +793,52 @@ async function runUserQueryBounded(
     // Not cursorable, and no user SQL has run. Roll back the savepoint and
     // retry on the direct-exec path.
     await client.query("ROLLBACK TO SAVEPOINT __pgmcp_sp");
-    await client.query("RELEASE SAVEPOINT __pgmcp_sp");
+    const unbound = options.planUnboundPlaceholders === true && params.length === 0;
+    // The savepoint is kept across the direct run only when a bind-count
+    // failure there is the expected answer (see below): it is what clears it.
+    if (!unbound) await client.query("RELEASE SAVEPOINT __pgmcp_sp");
     // Direct exec: the command tag postgres returns here IS the user's
     // statement tag (CREATE TABLE, INSERT, ...), so it's safe to surface.
-    const direct = await client.query({
-      text: sql,
-      values: params,
-      queryMode: "extended",
-    } as UserQueryConfig);
+    let direct: pg.QueryResult;
+    try {
+      direct = await client.query({
+        text: sql,
+        values: params,
+        queryMode: "extended",
+      } as UserQueryConfig);
+    } catch (directErr) {
+      if (!unbound || sqlState(directErr) !== BIND_COUNT_MISMATCH) throw directErr;
+      // 08P01 comes from BIND, the last step, so PARSE accepted the text: it
+      // is ONE statement (a multi-command string fails PARSE with 42601) whose
+      // `$n` placeholders have no values. That proof is what makes the simple
+      // protocol safe here -- it would otherwise run stacked statements, and a
+      // `COMMIT` among them would end the READ ONLY transaction. The text sent
+      // below is the identical string the proof was made on, and it is never
+      // given values: a bound NULL makes `col = $1` provably false and
+      // collapses the plan to a zero-cost Result.
+      await client.query("ROLLBACK TO SAVEPOINT __pgmcp_sp");
+      await client.query("RELEASE SAVEPOINT __pgmcp_sp");
+      // No values and no queryMode: pg sends a zero-value query on the simple
+      // protocol, the only one on which GENERIC_PLAN can leave `$n` unbound.
+      const simple = (await client.query({ text: sql })) as pg.QueryResult | pg.QueryResult[];
+      // A single statement yields one result; an array would mean the proof
+      // above did not hold, and nothing of it is returned.
+      if (Array.isArray(simple)) throw new Error("expected one statement, the server returned several results");
+      return { result: simple, viaCursor: false };
+    }
+    if (unbound) await client.query("RELEASE SAVEPOINT __pgmcp_sp");
     return { result: direct, viaCursor: false };
   }
 }
+
+/**
+ * SQLSTATE 08P01 (protocol_violation). On the extended protocol with no values
+ * it comes from BIND -- "bind message supplies 0 parameters, but prepared
+ * statement requires 1" -- and so proves PARSE succeeded: the text is a single
+ * statement. tools/index-advisor.ts:assertSingleStatement relies on the same
+ * proof.
+ */
+const BIND_COUNT_MISMATCH = "08P01";
 
 /**
  * One audit line for one agent statement (no-op unless POSTGRES_AUDIT_LOG /
@@ -1450,6 +1518,7 @@ async function runUserSqlInTransaction(
   params: unknown[],
   hooks: RunHooks,
   readOnly: boolean,
+  options: RunUserSqlOptions = {},
 ): Promise<ApiResponse<QueryResult>> {
   const maxRows = getMaxRows();
   const maxBytes = getMaxResultBytes();
@@ -1479,11 +1548,13 @@ async function runUserSqlInTransaction(
         }
         if (hooks.setup) await hooks.setup(client);
         guard.limitResultBytes(maxBytes);
-        return runUserQueryBounded(client, sql, params, maxRows);
+        return runUserQueryBounded(client, sql, params, maxRows, {
+          planUnboundPlaceholders: options.planUnboundPlaceholders,
+        });
       });
     });
   } catch (err) {
-    failed = { ok: false, error: formatPgError(err, sql) };
+    failed = { ok: false, error: formatPgError(err, sql, readOnly) };
     aborted = err instanceof StatementAbortError ? err : undefined;
   }
   // No connection: the pool refused one, or DATABASE_URL is unset. Returned
@@ -1509,6 +1580,21 @@ async function runUserSqlInTransaction(
   }
 }
 
+/** Per-call options for {@link runReadOnly}. */
+export interface RunUserSqlOptions {
+  /**
+   * The SQL is an `EXPLAIN (GENERIC_PLAN)` whose `$n` placeholders are left
+   * unbound on purpose. The extended protocol cannot run that (its BIND step
+   * refuses a parameter-count mismatch, 08P01) and binding dummy values would
+   * change the plan. With this set and no params, the 08P01 from the usual
+   * extended-protocol run is taken as proof the text is a single statement,
+   * and the identical text is then run on the simple protocol in the same
+   * READ ONLY transaction, under the same statement checks, deadline and
+   * byte cap. Any other failure is returned as it is.
+   */
+  planUnboundPlaceholders?: boolean;
+}
+
 /**
  * Run user-provided SQL in a READ ONLY transaction. Always rolls back.
  *
@@ -1519,13 +1605,18 @@ async function runUserSqlInTransaction(
  * server -- payloads like `COMMIT; DROP SCHEMA x CASCADE;` would otherwise
  * end the READ ONLY transaction mid-stream and run DDL in autocommit.
  * See: https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/
+ *
+ * The one exception is {@link RunUserSqlOptions.planUnboundPlaceholders}, which
+ * reaches the simple protocol only after the extended protocol has proved the
+ * identical text is a single statement.
  */
 export async function runReadOnly(
   sql: string,
   params: unknown[] = [],
   hooks: RunHooks = {},
+  options: RunUserSqlOptions = {},
 ): Promise<ApiResponse<QueryResult>> {
-  return runUserSqlInTransaction("BEGIN READ ONLY", sql, params, hooks, true);
+  return runUserSqlInTransaction("BEGIN READ ONLY", sql, params, hooks, true, options);
 }
 
 /**
@@ -1562,7 +1653,9 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
         await client.query("BEGIN");
         await guard.identifyBackend();
         guard.limitResultBytes(maxBytes);
-        return runUserQueryBounded(client, sql, params, maxRows);
+        // completeStatement: this transaction COMMITs, so a truncated result
+        // must not leave the statement part-way evaluated.
+        return runUserQueryBounded(client, sql, params, maxRows, { completeStatement: true });
       });
       await client.query("COMMIT");
       return { client, ...bounded };
@@ -1579,7 +1672,7 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
         // Ignore - best effort.
       }
     }
-    return { ok: false, error: formatPgError(err) };
+    return { ok: false, error: formatPgError(err, sql) };
   } finally {
     if (checkout !== undefined) {
       // A committed SET ROLE would otherwise reach the next call on this
@@ -1859,4 +1952,19 @@ export async function shutdown(): Promise<void> {
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/**
+ * Wrap a shutdown so every caller awaits the SAME run. index.ts hands this to
+ * SIGINT, SIGTERM and stdin 'end', which can fire together: with a plain
+ * "already exiting" flag the second trigger returned at once and its
+ * process.exit() ran while the first trigger's pool.end() was still in flight.
+ * Failures are swallowed -- the process is exiting either way.
+ */
+export function shareShutdown(run: () => Promise<void> = shutdown): () => Promise<void> {
+  let running: Promise<void> | undefined;
+  return () => {
+    running ??= run().catch(() => {});
+    return running;
+  };
 }

@@ -429,7 +429,13 @@ describe("stats tools (stubbed connect, no live DB)", () => {
       failing = [],
       empty = [],
       extSchema,
-    }: { failing?: StatsCategory[]; empty?: StatsCategory[]; extSchema?: string } = {},
+      rankingRows,
+    }: {
+      failing?: StatsCategory[];
+      empty?: StatsCategory[];
+      extSchema?: string;
+      rankingRows?: Record<string, unknown>[];
+    } = {},
   ) {
     seen = [];
     pooled = [];
@@ -453,7 +459,9 @@ describe("stats tools (stubbed connect, no live DB)", () => {
       seen.push({ sql, params });
       const category = categorize(sql);
       if (failing.includes(category)) throw new Error("permission denied for view");
-      return { rows: empty.includes(category) ? [] : rowsFor(sql) };
+      if (empty.includes(category)) return { rows: [] };
+      if (category === "ranking" && rankingRows) return { rows: rankingRows };
+      return { rows: rowsFor(sql) };
     });
     stubConnect(() => client);
   }
@@ -594,6 +602,26 @@ describe("stats tools (stubbed connect, no live DB)", () => {
       pooled.some((q) => q.includes("extnamespace::regnamespace::text AS schema")),
       "the extension probe must ask for the schema",
     );
+  });
+
+  it("pg_top_queries: a NULL query text passes output validation instead of failing the tool", async () => {
+    // pg_stat_statements returns query = NULL once its external query-text
+    // file is lost or garbage-collected, and '<insufficient privilege>' for
+    // another role's statement. The counters on such a row are still real, so
+    // the row stays; the schema must accept it or the MCP layer rejects the
+    // WHOLE result for one unreadable row.
+    const base = rowsFor("FROM pg_stat_statements\n")[0] as Record<string, unknown>;
+    installStub("1.9", {
+      rankingRows: [
+        { ...base, query: null },
+        { ...base, query: "<insufficient privilege>" },
+      ],
+    });
+    const res = (await pgTopQueries.handler({})) as StatsResponse;
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data.rows[0]?.query, null);
+    const parsed = pgTopQueries.outputSchema!.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
   });
 
   it("pg_top_queries: a probe row without a schema falls back to the bare view names", async () => {

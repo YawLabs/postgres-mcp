@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { shutdown } from "../api.js";
 import { initAudit, resetAuditForTests, setAuditSinkForTests } from "../audit.js";
-import { stubConnect, stubPoolQuery, withStubbedPool } from "../test-helpers/pool-stub.js";
+import { stubClient, stubConnect, stubPoolQuery, withStubbedPool } from "../test-helpers/pool-stub.js";
 import { explainTools } from "./explain.js";
 
 const [pgExplain] = explainTools;
@@ -1513,5 +1513,100 @@ describe("pg_explain audit line when the hypothetical-index setup fails (stubbed
     assert.equal(explain.rows, null);
     assert.equal(explain.sqlstate, "42P01");
     assert.equal(explain.params, 0);
+  });
+});
+
+// GENERIC_PLAN leaves `$n` unbound, which the extended protocol refuses at BIND
+// (08P01, measured on PostgreSQL 19: "bind message supplies 0 parameters, but
+// prepared statement "" requires 1"). The handler has to plan it on the simple
+// protocol, and only after that refusal proved the text is one statement.
+describe("pg_explain generic_plan reaches the planner with its placeholders unbound", () => {
+  const SQL = "SELECT * FROM t WHERE id = $1";
+  const EXPLAIN_SQL = `EXPLAIN (GENERIC_PLAN) ${SQL}`;
+
+  interface Seen {
+    text: string;
+    values: unknown[] | undefined;
+    queryMode: string | undefined;
+  }
+
+  /** A PG16 fake whose extended EXPLAIN fails `extendedCode`; the simple one plans. */
+  async function withGenericPlanServer<T>(extendedCode: string, fn: (seen: Seen[]) => Promise<T>): Promise<T> {
+    const seen: Seen[] = [];
+    const client = stubClient(async (config: unknown) => {
+      const s: Seen =
+        typeof config === "string"
+          ? { text: config, values: undefined, queryMode: undefined }
+          : {
+              text: (config as { text: string }).text,
+              values: (config as { values?: unknown[] }).values,
+              queryMode: (config as { queryMode?: string }).queryMode,
+            };
+      seen.push(s);
+      if (s.text.startsWith("DECLARE")) {
+        throw Object.assign(new Error('syntax error at or near "EXPLAIN"'), { code: "42601" });
+      }
+      if (s.text.startsWith("EXPLAIN") && s.queryMode === "extended") {
+        throw Object.assign(new Error("bind message supplies 0 parameters"), { code: extendedCode });
+      }
+      if (s.text.startsWith("EXPLAIN")) {
+        return {
+          rows: [{ "QUERY PLAN": "Index Scan using t_pkey on t  (cost=0.15..8.17 rows=1 width=4)" }],
+          fields: [],
+          command: "EXPLAIN",
+          rowCount: 1,
+        };
+      }
+      return { rows: [], fields: [], command: "", rowCount: 0 };
+    });
+    return withStubbedPool(async () => {
+      stubPoolQuery(async (text) => {
+        if (text.includes("server_version_num")) return { rows: [{ v: "160000" }] };
+        return { rows: [] };
+      });
+      stubConnect(() => client);
+      return fn(seen);
+    });
+  }
+
+  it("plans over the simple protocol, on the identical text, after the 08P01 proof", async () => {
+    await withGenericPlanServer("08P01", async (seen) => {
+      const result = (await pgExplain.handler({ sql: SQL, generic_plan: true })) as {
+        ok: boolean;
+        error?: string;
+        data?: { plan: string };
+      };
+      assert.equal(result.ok, true, result.error);
+      assert.match(result.data?.plan ?? "", /^Index Scan using t_pkey/);
+      assert.equal(seen[0]?.text, "BEGIN READ ONLY");
+      const runs = seen.filter((s) => s.text === EXPLAIN_SQL);
+      assert.equal(runs.length, 2, JSON.stringify(seen));
+      assert.equal(runs[0]?.queryMode, "extended");
+      // Nothing bound on either run: a bound NULL would collapse the plan.
+      assert.deepEqual(runs[0]?.values, []);
+      assert.equal(runs[1]?.queryMode, undefined);
+      assert.equal(runs[1]?.values, undefined);
+    });
+  });
+
+  it("surfaces a multi-statement refusal and never sends the text on the simple protocol", async () => {
+    await withGenericPlanServer("42601", async (seen) => {
+      const result = (await pgExplain.handler({ sql: `${SQL}; SELECT 1`, generic_plan: true })) as {
+        ok: boolean;
+        error?: string;
+      };
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /\(code: 42601\)/);
+      assert.equal(seen.filter((s) => s.text.startsWith("EXPLAIN") && s.queryMode !== "extended").length, 0);
+    });
+  });
+
+  it("leaves a placeholder without generic_plan to fail as before", async () => {
+    await withGenericPlanServer("08P01", async (seen) => {
+      const result = (await pgExplain.handler({ sql: SQL })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /\(code: 08P01\)/);
+      assert.equal(seen.filter((s) => s.text.startsWith("EXPLAIN") && s.queryMode !== "extended").length, 0);
+    });
   });
 });

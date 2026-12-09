@@ -1433,17 +1433,29 @@ export const indexAdvisorTools = [
         // total_time became total_exec_time. Same probe pg_top_queries does.
         const extVersion = versionRes.data[0]?.version ?? "0";
         const totalCol = compareVersions(extVersion, "1.8") >= 0 ? "total_exec_time" : "total_time";
-        const topRes = await runInternal<{ query: string; calls: string }>(
+        // `query` is NULL when pg_stat_statements lost its external query-text
+        // file (garbage-collected or reset under it), and the literal
+        // '<insufficient privilege>' for another role's statements when this
+        // role lacks pg_read_all_stats. Neither is plannable, and NULL used to
+        // reach the read-only guard as a TypeError that failed the whole call.
+        // Filtered HERE, before ORDER BY / LIMIT, so unusable rows do not eat
+        // the top-N slots the caller asked for.
+        const topRes = await runInternal<{ query: string | null; calls: string }>(
           `SELECT query, calls::text AS calls
              FROM pg_stat_statements
             WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
               AND calls > 0
+              AND query IS NOT NULL
+              AND query <> '<insufficient privilege>'
             ORDER BY ${totalCol} DESC NULLS LAST
             LIMIT $1`,
           [limit],
         );
         if (!topRes.ok) return topRes;
         for (const row of topRes.data ?? []) {
+          // Belt to the SQL filter's braces: a null that slipped through must
+          // be skipped, not handed to the guard as a non-string.
+          if (typeof row.query !== "string") continue;
           // `calls` is reported to the caller as text (lossless), but the WEIGHT
           // is a multiplier on a float cost -- precision past 2^53 is irrelevant
           // to a ranking, and a NaN from a malformed value would poison every
@@ -1456,11 +1468,17 @@ export const indexAdvisorTools = [
           });
         }
         if (workload.length === 0) {
+          // Empty can mean nothing ran, OR that every row was filtered above as
+          // unreadable (text lost, or other roles' statements without
+          // pg_read_all_stats) -- so the message names all three ways out
+          // rather than claiming nothing was recorded.
           return {
             ok: false,
             error:
-              "pg_stat_statements is installed but recorded no statements for this database. " +
-              "Run the workload first, or pass `statements` explicitly.",
+              "pg_stat_statements is installed but recorded no readable statements for this database " +
+              "(rows whose query text was lost, and other roles' statements when this role lacks " +
+              "pg_read_all_stats, are skipped). Run the workload first, grant pg_read_all_stats, " +
+              "or pass `statements` explicitly.",
           };
         }
       }

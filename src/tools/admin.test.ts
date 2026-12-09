@@ -1139,6 +1139,7 @@ const pgReplicationStatus = adminTools.find((t) => t.name === "pg_replication_st
 describe("pg_replication_status with a redacted replica row (stubbed connect, no live DB)", () => {
   function installStub(replicas: Record<string, unknown>[]) {
     const client = stubClient(async (sql: string) => {
+      if (sql.includes("pg_stat_wal_receiver")) return { rows: [] };
       if (sql.includes("pg_stat_replication")) return { rows: replicas };
       if (sql.includes("pg_replication_slots")) return { rows: [] };
       return { rows: [{ is_in_recovery: false, wal_position: "0/16B3748" }] };
@@ -1184,6 +1185,164 @@ describe("pg_replication_status with a redacted replica row (stubbed connect, no
     const res = (await pgReplicationStatus.handler()) as { ok: boolean; data: Record<string, unknown> };
     assert.equal(pgReplicationStatus.outputSchema.safeParse(res.data).success, true);
     assert.equal("_warnings" in res.data, false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// pg_replication_status wal_receiver section (stubbed connect, no live DB).
+//
+// The description promised "upstream status" on a replica while nothing read
+// pg_stat_wal_receiver. The view has a row only while a WAL receiver runs, and
+// shows a role without pg_read_all_stats the pid alone (walreceiver.c).
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("pg_replication_status wal_receiver (stubbed connect, no live DB)", () => {
+  let seen: string[] = [];
+
+  function installStub(receiver: Record<string, unknown>[] | "fail") {
+    seen = [];
+    const client = stubClient(async (sql: string) => {
+      seen.push(sql);
+      if (sql.includes("pg_stat_wal_receiver")) {
+        if (receiver === "fail") throw Object.assign(new Error("permission denied for view"), { code: "42501" });
+        return { rows: receiver };
+      }
+      if (sql.includes("pg_stat_replication")) return { rows: [] };
+      if (sql.includes("pg_replication_slots")) return { rows: [] };
+      return { rows: [{ is_in_recovery: true, wal_position: "0/3000148" }] };
+    });
+    stubConnect(() => client);
+  }
+
+  useStubbedPool();
+
+  const STREAMING = {
+    pid: 4242,
+    status: "streaming",
+    sender_host: "primary.internal",
+    sender_port: 5432,
+    slot_name: "replica_1",
+    receive_start_lsn: "0/3000000",
+    written_lsn: "0/3000148",
+    flushed_lsn: "0/3000148",
+    latest_end_lsn: "0/3000148",
+    latest_end_time: "2026-12-08 10:00:00.123+00",
+    last_msg_send_time: "2026-12-08 10:00:05.001+00",
+    last_msg_receipt_time: "2026-12-08 10:00:05.002+00",
+    last_msg_receipt_age_seconds: 0.5,
+  };
+  // What the view shows a role without pg_read_all_stats: the pid, nothing else.
+  const REDACTED_RECEIVER = Object.fromEntries(Object.keys(STREAMING).map((k) => [k, k === "pid" ? 4242 : null]));
+
+  it("is null with no warning when no receiver runs (primary / standalone)", async () => {
+    installStub([]);
+    const res = (await pgReplicationStatus.handler()) as { ok: boolean; data: Record<string, unknown> };
+    assert.equal(res.ok, true);
+    assert.equal(res.data.wal_receiver, null);
+    assert.equal("_warnings" in res.data, false);
+    assert.equal(pgReplicationStatus.outputSchema.safeParse(res.data).success, true);
+  });
+
+  it("reports the upstream connection on a streaming replica and passes the outputSchema", async () => {
+    installStub([STREAMING]);
+    const res = (await pgReplicationStatus.handler()) as { ok: boolean; data: Record<string, unknown> };
+    assert.deepEqual(res.data.wal_receiver, STREAMING);
+    assert.equal("_warnings" in res.data, false);
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: an undeclared key is stripped on parse.
+    assert.deepEqual((parsed.data as { wal_receiver: unknown }).wal_receiver, STREAMING);
+  });
+
+  it("never reads conninfo (the upstream connection string)", async () => {
+    installStub([]);
+    await pgReplicationStatus.handler();
+    const sql = seen.find((s) => s.includes("pg_stat_wal_receiver")) ?? "";
+    assert.ok(sql.length > 0, "the wal_receiver query should run");
+    assert.doesNotMatch(sql, /conninfo/);
+  });
+
+  it("a redacted receiver row passes the outputSchema and says why it is null", async () => {
+    installStub([REDACTED_RECEIVER]);
+    const res = (await pgReplicationStatus.handler()) as {
+      ok: boolean;
+      data: Record<string, unknown> & { _warnings?: string[] };
+    };
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.deepEqual(res.data.wal_receiver, REDACTED_RECEIVER);
+    assert.deepEqual(res.data._warnings, [
+      "wal_receiver has null status / sender / LSNs: the connecting role lacks pg_read_all_stats",
+    ]);
+  });
+
+  it("a failed fetch degrades to null plus a warning and keeps the rest", async () => {
+    installStub("fail");
+    const res = (await pgReplicationStatus.handler()) as {
+      ok: boolean;
+      data: Record<string, unknown> & { _warnings?: string[] };
+    };
+    assert.equal(res.ok, true);
+    assert.equal(res.data.wal_receiver, null);
+    assert.equal(res.data.is_replica, true);
+    assert.equal(res.data.wal_position, "0/3000148");
+    assert.equal(res.data._warnings?.length, 1);
+    assert.match(res.data._warnings?.[0] ?? "", /^wal_receiver fetch failed: /);
+    assert.equal(pgReplicationStatus.outputSchema.safeParse(res.data).success, true);
+  });
+
+  it("the description names pg_stat_wal_receiver as the source of upstream status", () => {
+    assert.match(pgReplicationStatus.description, /`pg_stat_wal_receiver`/);
+    assert.match(pgReplicationStatus.description, /`wal_receiver` shows the upstream connection/);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// pg_list_roles member_of and pg_inspect_locks pair dedupe (stubbed pool).
+//
+// Both are SQL-shape fixes whose duplicate rows only a real server produces
+// (PG16+ per-grantor pg_auth_members rows; parallel-query PIDs repeated by
+// pg_blocking_pids), so the unit test pins the statement and the description.
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("pg_list_roles member_of (stubbed pool, no live DB)", () => {
+  const pgListRoles = adminTools.find((t) => t.name === "pg_list_roles")!;
+  useStubbedPool();
+
+  it("aggregates DISTINCT role names, so a per-grantor duplicate (PG16+) lists once", async () => {
+    let seen = "";
+    stubPoolQuery(async (text) => {
+      seen = text;
+      return { rows: [] };
+    });
+    const res = (await pgListRoles.handler({})) as { ok: boolean };
+    assert.equal(res.ok, true);
+    // ORDER BY must repeat the DISTINCT expression, cast included, or postgres
+    // rejects the aggregate.
+    assert.match(seen, /array_agg\(DISTINCT g\.rolname::text ORDER BY g\.rolname::text\)/);
+  });
+
+  it("the description says DIRECT memberships, matching what the query reads", () => {
+    assert.doesNotMatch(pgListRoles.description, /inherited role memberships/);
+    assert.match(pgListRoles.description, /DIRECT role memberships/);
+  });
+});
+
+describe("pg_inspect_locks (blocked, blocking) pairs (stubbed pool, no live DB)", () => {
+  const pgInspectLocks = adminTools.find((t) => t.name === "pg_inspect_locks")!;
+  useStubbedPool();
+
+  it("deduplicates pg_blocking_pids() so each pair appears once", async () => {
+    let seen = "";
+    stubPoolQuery(async (text) => {
+      seen = text;
+      return { rows: [] };
+    });
+    const res = (await pgInspectLocks.handler({})) as { ok: boolean };
+    assert.equal(res.ok, true);
+    assert.match(seen, /JOIN LATERAL \(SELECT DISTINCT unnest\(pg_blocking_pids\(bl\.pid\)\)\) AS bpid\(pid\) ON TRUE/);
+    assert.doesNotMatch(seen, /JOIN LATERAL unnest\(pg_blocking_pids/);
+    assert.match(pgInspectLocks.description, /one row per \(blocked_pid, blocking_pid\) pair/);
   });
 });
 

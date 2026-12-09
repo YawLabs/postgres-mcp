@@ -432,6 +432,25 @@ assert_release_branch() {
   a worktree of your own) and re-run './release.sh ${VERSION}'."
 }
 
+# assert_tested_head <when>: fail unless HEAD is still the commit steps 1-2
+# linted and tested (TESTED_HEAD, recorded right before step 1). The branch
+# NAME staying put is not enough: another session committing to that same
+# branch during the minutes-long lint + suite + matrix would otherwise have its
+# commits carried into the bump commit's parent chain, tagged and published
+# without ever being tested. Recorded per run, so a resume whose bump commit
+# already exists from an earlier run is fine: that commit is HEAD when this run
+# records TESTED_HEAD, and this run's checks test it.
+assert_tested_head() {
+  local now
+  now=$(git rev-parse HEAD 2>/dev/null || echo "")
+  [ "$now" = "$TESTED_HEAD" ] && return 0
+  fail "HEAD moved from ${TESTED_HEAD} to ${now:-unknown} since lint and tests started ($1).
+  Another session committed to '$RELEASE_BRANCH' in this checkout, so the commits
+  now at HEAD were never linted or tested by this run. Nothing was committed,
+  tagged or published. Review what landed (git log --oneline ${TESTED_HEAD}..HEAD),
+  then re-run './release.sh ${VERSION}' (or release from a worktree of your own)."
+}
+
 # Releasing from a non-default branch tags a commit that is not on the default
 # branch, which is almost always a mistake -- but not always (hotfix branches
 # are real), so warn rather than block. RELEASE_BRANCH_OK=1 silences it.
@@ -551,6 +570,11 @@ fi
 # =============================================================================
 step 1 "Lint"
 
+# The commit steps 1-2 vouch for. Recorded here, after the optional pre-release
+# commit and the resume checks, and re-checked before anything is written
+# (assert_tested_head).
+TESTED_HEAD=$(git rev-parse HEAD) || fail "Could not read HEAD before lint"
+
 npm run lint || fail "Lint failed"
 info "Lint passed"
 
@@ -602,6 +626,7 @@ step 3 "Bump version to $VERSION"
 # anything is written: the branch (see assert_release_branch) and the version
 # on disk, which the pre-flight read is no longer evidence of.
 assert_release_branch "before the version bump"
+assert_tested_head "before the version bump"
 CURRENT_VERSION=$(node -p "require('./package.json').version")
 if [ "$CURRENT_VERSION" = "$VERSION" ]; then
   info "Already at v${VERSION} - skipping"
@@ -650,6 +675,7 @@ step 4 "Commit, tag, and push"
 # Re-read, do not trust step 3's view: the commit lands on whatever is checked
 # out NOW and carries whatever package.json says NOW.
 assert_release_branch "before the bump commit"
+assert_tested_head "before the bump commit"
 PKG_VERSION_NOW=$(node -p "require('./package.json').version")
 if [ "$PKG_VERSION_NOW" != "$VERSION" ]; then
   fail "package.json says ${PKG_VERSION_NOW}, not ${VERSION}, at the commit step -- something rewrote it after step 3. Nothing was committed, tagged or published. Check 'git status' and re-run."
@@ -660,12 +686,21 @@ BUMP_FILES="package.json package-lock.json"
 # CHANGELOG.md is bumped above (Unreleased -> this version) and must ride
 # the same commit, or the promotion is left as uncommitted working-tree dirt.
 [ -f CHANGELOG.md ] && BUMP_FILES="$BUMP_FILES CHANGELOG.md"
+# shellcheck disable=SC2086 # BUMP_FILES is a space-separated list of fixed names, split on purpose
 if [ -n "$(git status --porcelain $BUMP_FILES 2>/dev/null)" ]; then
   git add $BUMP_FILES
-  git commit -m "v${VERSION}"
+  # Pathspec, not a bare commit: the index is shared with every other session in
+  # this checkout, and a bare `git commit` would sweep whatever they staged into
+  # the release commit. With paths, git commits only these files' contents.
+  git commit -m "v${VERSION}" -- $BUMP_FILES || fail "git commit of the version bump failed -- nothing was tagged or published"
   info "Committed version bump"
+  # Close the gap between assert_tested_head and the commit: the tag must land
+  # on the tested commit's direct child, never on someone else's commit.
+  [ "$(git rev-parse HEAD^ 2>/dev/null)" = "$TESTED_HEAD" ] \
+    || fail "The bump commit's parent is not the tested commit ${TESTED_HEAD} -- another session committed to '$RELEASE_BRANCH' in between. The bump commit exists locally; nothing was tagged or pushed. Review git log --oneline ${TESTED_HEAD}..HEAD and re-run."
 else
   info "Nothing to commit"
+  assert_tested_head "before tagging"
 fi
 
 RELEASE_SHA=$(git rev-parse HEAD)
