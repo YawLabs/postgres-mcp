@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-09
+
 ### Fixed
 - **`pg_explain` with `generic_plan`, and `pg_index_advisor`, plan statements whose placeholder has no inferable
   type.** A placeholder used only as `$2 IS NULL`, or a numbering gap (`WHERE oid = $2` with no `$1`), fails the
