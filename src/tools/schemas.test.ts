@@ -63,7 +63,7 @@ const AGGREGATING_QUERIES = ["foreignKeys", "referencedBy"] as const;
 function rowsFor(sql: string): Record<string, unknown>[] {
   switch (categorize(sql)) {
     case "kind":
-      return [{ kind: "table" }];
+      return [{ kind: "table", comment: null }];
     case "columns":
       // The PG18-only column is mirrored the way the server would: present
       // only when the handler actually named it.
@@ -77,6 +77,7 @@ function rowsFor(sql: string): Record<string, unknown>[] {
           generated: null,
           identity: "always",
           ordinal_position: 1,
+          comment: null,
           ...(sql.includes("not_null_validated") ? { not_null_validated: true } : {}),
         },
       ];
@@ -94,6 +95,7 @@ interface DescribeResponse {
     schema: string;
     table: string;
     kind: string;
+    comment?: string | null;
     columns: unknown[] | undefined;
     _warnings?: string[];
   };
@@ -421,5 +423,95 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
       assert.deepEqual(q.params, ["test_fixture", "t"], `${categorize(q.sql)} should bind the caller's schema`);
     }
     assert.equal(res.data?.schema, "test_fixture");
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Table and column comments. pg_description is read through the two
+  // built-ins, both NULL when no COMMENT ON exists; neither is version-gated
+  // (obj_description / col_description exist on every supported release).
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("the kind query selects obj_description and the columns query selects col_description", async () => {
+    installStub(180_000);
+    await pgDescribeTable.handler({ table: "t" });
+    assert.match(sqlFor("kind"), /pg_catalog\.obj_description\(c\.oid, 'pg_class'\) AS comment/);
+    assert.match(sqlFor("columns"), /pg_catalog\.col_description\(a\.attrelid, a\.attnum\) AS comment/);
+    // No version gate: both built-ins exist on every supported server, so the
+    // columns query carries col_description below PG18 too.
+    installStub(150_000);
+    await pgDescribeTable.handler({ table: "t" });
+    assert.match(sqlFor("kind"), /pg_catalog\.obj_description\(c\.oid, 'pg_class'\) AS comment/);
+    assert.match(sqlFor("columns"), /pg_catalog\.col_description\(a\.attrelid, a\.attnum\) AS comment/);
+  });
+
+  it("passes table and column comments through to the response, and the outputSchema accepts it", async () => {
+    installStub(180_000, {
+      kind: [{ kind: "table", comment: "Users table" }],
+      columns: [
+        {
+          name: "id",
+          type: "integer",
+          nullable: false,
+          default_value: null,
+          generation_expression: null,
+          generated: null,
+          identity: "always",
+          ordinal_position: 1,
+          comment: "Primary key",
+          not_null_validated: true,
+        },
+      ],
+    });
+    const res = (await pgDescribeTable.handler({ table: "t" })) as DescribeResponse;
+    assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+    assert.equal(res.data?.comment, "Users table");
+    const col = res.data?.columns?.[0] as Record<string, unknown> | undefined;
+    assert.ok(col, "expected a column row");
+    assert.equal(col.comment, "Primary key");
+    const parsed = pgDescribeTable.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, `outputSchema rejected the response: ${JSON.stringify(parsed.error?.issues)}`);
+  });
+
+  it("reports comment: null when the relation has no comment or the kind fetch failed", async () => {
+    installStub(180_000, { kind: [{ kind: "table", comment: null }] });
+    const uncommented = (await pgDescribeTable.handler({ table: "t" })) as DescribeResponse;
+    assert.equal(uncommented.data?.comment, null);
+    assert.equal(pgDescribeTable.outputSchema.safeParse(uncommented.data).success, true);
+
+    installStub(180_000, { kind: new Error("permission denied") });
+    const failed = (await pgDescribeTable.handler({ table: "t" })) as DescribeResponse;
+    assert.equal(failed.ok, true);
+    assert.equal(failed.data?.comment, null);
+    assert.equal(pgDescribeTable.outputSchema.safeParse(failed.data).success, true);
+  });
+
+  it("a non-null column comment in a pre-18-shaped response still passes the outputSchema", async () => {
+    // rowsFor mirrors the server: no not_null_validated key below PG18. The
+    // schema must accept a comment-bearing row there just as on PG18.
+    installStub(150_000, {
+      columns: [
+        {
+          name: "id",
+          type: "integer",
+          nullable: false,
+          default_value: null,
+          generation_expression: null,
+          generated: null,
+          identity: "always",
+          ordinal_position: 1,
+          comment: "Primary key",
+        },
+      ],
+    });
+    const res = (await pgDescribeTable.handler({ table: "t" })) as DescribeResponse;
+    assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+    const col = res.data?.columns?.[0] as Record<string, unknown> | undefined;
+    assert.equal(col?.comment, "Primary key");
+    const parsed = pgDescribeTable.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, `outputSchema rejected the response: ${JSON.stringify(parsed.error?.issues)}`);
+  });
+
+  it("the description mentions table and column comments", () => {
+    assert.match(pgDescribeTable.description, /`comment`/);
   });
 });

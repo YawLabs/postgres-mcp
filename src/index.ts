@@ -4,9 +4,11 @@ import { writeSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { isWritesAllowed, shareShutdown, shutdown } from "./api.js";
+import { approvalWarning, buildToolMeta, isRequireApprovalEnabled } from "./approval.js";
 import { initAudit } from "./audit.js";
 import { wrapToolHandler } from "./mcp-wrapper.js";
 import { runRolePreflight } from "./preflight.js";
+import { activityTools } from "./tools/activity.js";
 import { adminTools } from "./tools/admin.js";
 import { explainTools } from "./tools/explain.js";
 import { healthTools } from "./tools/health.js";
@@ -14,6 +16,8 @@ import { indexAdvisorTools } from "./tools/index-advisor.js";
 import { ioTools } from "./tools/io.js";
 import { queryTools } from "./tools/query.js";
 import { schemaTools } from "./tools/schemas.js";
+import { serverStatsTools } from "./tools/server-stats.js";
+import { settingsTools } from "./tools/settings.js";
 import { statsTools } from "./tools/stats.js";
 
 // Injected at build time by esbuild; falls back to reading package.json for tsc builds.
@@ -140,6 +144,9 @@ const allTools = [
   ...statsTools,
   ...ioTools,
   ...adminTools,
+  ...settingsTools,
+  ...activityTools,
+  ...serverStatsTools,
 ];
 
 /**
@@ -160,6 +167,7 @@ function createServer(): McpServer {
     name: "@yawlabs/postgres-mcp",
     version,
   });
+  const requireApproval = isRequireApprovalEnabled();
 
   // `server.tool()` was deprecated through SDK 1.x and is GONE in v2.
   // registerTool takes the same information as a config object and is the only
@@ -189,6 +197,13 @@ function createServer(): McpServer {
         // schemas follow to stay inside that contract.
         outputSchema: tool.outputSchema,
         annotations: tool.annotations,
+        // `_meta["anthropic/requiresUserInteraction"]` only under the opt-in
+        // POSTGRES_REQUIRE_APPROVAL=1, and only for tools whose readOnlyHint is
+        // false (the README's "Always prompt" class) -- derived from the
+        // annotation, not a name list, so a new non-read-only tool joins the
+        // set automatically. undefined otherwise, so tools/list is unchanged
+        // by default.
+        _meta: buildToolMeta(tool, { requireApproval }),
       },
       wrapToolHandler(tool.handler as (input: unknown) => Promise<unknown>, tool.name),
     );
@@ -233,7 +248,13 @@ const writesAllowed = isWritesAllowed();
 const writesNote = writesAllowed
   ? "writes ENABLED"
   : "read-only transactions; the database role is the real boundary, checking it";
-console.error(`@yawlabs/postgres-mcp v${version} ready (${allTools.length} tools, ${writesNote})`);
+const approvalNote = isRequireApprovalEnabled() ? ", forced approval on state-changing tools" : "";
+// A security opt-in set to a value that did not enable it ("yes", "on", a typo)
+// gets one line rather than reading as silently on or off. Printed BEFORE the
+// ready banner so it is never mistaken for a later line.
+const approvalIssue = approvalWarning();
+if (approvalIssue !== null) console.error(`[postgres-mcp] ${approvalIssue}`);
+console.error(`@yawlabs/postgres-mcp v${version} ready (${allTools.length} tools, ${writesNote}${approvalNote})`);
 // Not awaited: serving must not wait on the database. It never rejects.
 void runRolePreflight(writesAllowed);
 

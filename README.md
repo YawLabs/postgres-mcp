@@ -11,7 +11,18 @@ One click adds this to your local Yaw MCP config so it's available in every Yaw 
 
 Built and maintained by [Yaw Labs](https://yaw.sh).
 
-## What's new in 0.14
+## What's new in 0.16
+
+0.16 adds the PostgreSQL 17-19 observability surface the server did not read yet, and closes three defects. Full detail in the [CHANGELOG](CHANGELOG.md).
+
+- **`pg_activity`** -- live progress of maintenance operations in flight: every `pg_stat_progress_*` view (VACUUM, ANALYZE, CREATE INDEX, CLUSTER/REPACK, COPY, base backup, and PG19's `pg_stat_progress_repack`), plus a `waits` summary of what sessions are waiting on, with descriptions from `pg_wait_events` on PG17+.
+- **`pg_server_stats`** -- cluster-wide statistics from `pg_stat_checkpointer` (PG17+), and on PG19+ `pg_stat_lock`, `pg_stat_recovery` and `pg_stat_autovacuum_scores` (per-table autovacuum scores, ordered). Requires PostgreSQL 17+.
+- **`pg_show_settings`** -- `pg_settings` (value, unit, source, sourcefile/sourceline, pending_restart, context, bounds) plus rejected lines from `pg_file_settings` and `pg_hba_file_rules`.
+- **`pg_describe_table` reports table and column comments** (`comment`, from `obj_description` / `col_description`), so the schema an agent sees carries the `COMMENT ON` semantics.
+- **`POSTGRES_REQUIRE_APPROVAL=1`** (opt-in) marks `pg_query`, `pg_explain` and `pg_kill` with `_meta["anthropic/requiresUserInteraction"] = true` so clients that honor the key prompt even on an allow-rule.
+- **Fixes:** `pg_index_advisor` schema-qualifies `pg_stat_statements` (it failed 42P01 when the extension lived off `search_path`); `pg_inspect_locks` / `pg_replication_status` round their duration and lag seconds instead of a `numeric(10, 2)` cast that overflowed at ~3.2 years; the README now has a [Tailscale](#connecting-over-tailscale) section and registry metadata declares `DATABASE_URL`.
+
+## What was new in 0.14
 
 0.14 is a hardening release: the read-only paths refuse more, results and run time are bounded, and the server checks the role it was given. Full detail in the [CHANGELOG](CHANGELOG.md).
 
@@ -57,6 +68,14 @@ None of them position themselves as a general-purpose daily driver you'd hand to
 - **Role and privilege awareness** - `pg_list_roles` and `pg_table_privileges` for the common "who can touch what?" questions.
 - **Instant startup** - ships as a single bundled file with zero runtime dependencies. No multi-minute `node_modules` install on every `npx` cold start.
 - **Result truncation** - large result sets are capped at `POSTGRES_MAX_ROWS` (default 1000) with a `truncated: true` flag, so a stray `SELECT * FROM events` doesn't blow out the model context.
+- **PostgreSQL 17-19 observability** - `pg_activity` (live progress of VACUUM / ANALYZE / CREATE INDEX / CLUSTER / REPACK / COPY / base backup, plus a wait-event summary with `pg_wait_events` descriptions), `pg_server_stats` (checkpointer, `pg_stat_lock`, `pg_stat_recovery`, per-table autovacuum scores), `pg_show_settings` (GUCs and rejected `postgresql.conf` / `pg_hba.conf` lines), and table/column `COMMENT ON` text in `pg_describe_table`.
+
+### Trust signals
+
+- **Tests run locally, against real servers.** `npm test` is unit + stubbed-pool; `npm run test:integration` runs against PostgreSQL 15, 17, 18 and 19 with `POSTGRES_MCP_INTEGRATION=1` and a disposable `DATABASE_URL` (see [Development](#development)). The release script runs lint, typecheck, the full suite and the integration matrix before it tags.
+- **No CI to fall behind.** Releases are cut from the workstation by `release.sh`: lint -> typecheck -> test -> bump -> commit -> tag -> push -> npm publish -> MCP Registry publish, with the registry token checked before anything ships. What you install is what that run tested.
+- **The security boundary is named, not implied.** The README says [what this server cannot enforce](#what-this-server-cannot-enforce), the startup role check warns on stderr, and the read-only paths refuse the statement shapes that step around `BEGIN READ ONLY` rather than claiming to be a sandbox.
+- **Every tool declares `outputSchema` + `structuredContent`, `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`, and a title.** The `tools/list` payload (outputSchema as a JSON Schema object, the four boolean hints, both title locations) is asserted over the wire by the suite for both eras -- the legacy 2024-11-05 handshake and 2026-07-28 `tools/list` -- not just in the source; `structuredContent` on results is covered by the handler tests and the live integration runs.
 
 ## Quick start
 
@@ -162,10 +181,12 @@ Set `ALLOW_WRITES=1` so `pg_query` will issue writes, and rely on the role to ke
 
 Tools split across two classes. **Treat the first list as auto-allowable only once `DATABASE_URL` is a least-privilege role with no warnings from the startup check.** Under a superuser or an over-granted role, prompt for these too, `pg_readonly` above all.
 
-- **Auto-allow:** `pg_readonly` (`BEGIN READ ONLY` plus best-effort statement checks; its safety comes from the role), `pg_index_advisor` (only ever EXPLAINs the statements it is given, never with ANALYZE, inside `BEGIN READ ONLY`), plus the introspection and diagnostics tools (`pg_list_*`, `pg_describe_table`, `pg_search_columns`, `pg_health`, `pg_inspect_locks`, `pg_table_bloat`, `pg_unused_indexes`, `pg_seq_scan_tables`, `pg_top_queries`, `pg_io_stats`, `pg_replication_status`, `pg_advisor`, `pg_table_privileges`).
+- **Auto-allow:** `pg_readonly` (`BEGIN READ ONLY` plus best-effort statement checks; its safety comes from the role), `pg_index_advisor` (only ever EXPLAINs the statements it is given, never with ANALYZE, inside `BEGIN READ ONLY`), plus the introspection and diagnostics tools (`pg_list_*`, `pg_describe_table`, `pg_search_columns`, `pg_health`, `pg_inspect_locks`, `pg_table_bloat`, `pg_unused_indexes`, `pg_seq_scan_tables`, `pg_top_queries`, `pg_io_stats`, `pg_replication_status`, `pg_advisor`, `pg_table_privileges`, `pg_show_settings`, `pg_activity`, `pg_server_stats`).
 - **Always prompt:** `pg_query` (writes when `ALLOW_WRITES=1` is set and the role allows it), `pg_explain` (`analyze: true` executes the statement; with `ALLOW_WRITES=1` that includes writes, which are rolled back, and without it the tool has the same reach as `pg_readonly`), `pg_kill` (changes session state; requires `ALLOW_WRITES=1`).
 
 The split follows each tool's `readOnlyHint` annotation, and Claude Code's `permissions` block and mcp.hosting's per-tool toggle both honor it. The hint describes what a tool is meant to do; it cannot promise what the connected role is able to do.
+
+**Forced approval (`POSTGRES_REQUIRE_APPROVAL=1`, opt-in).** Setting `POSTGRES_REQUIRE_APPROVAL=1` marks the three **Always prompt** tools (`pg_query`, `pg_explain`, `pg_kill`) with `_meta["anthropic/requiresUserInteraction"] = true` in `tools/list`, so a client that honors the key prompts even when an allow-rule matches (and denies in a never-prompt mode). It is off by default so unattended agents do not change behavior on upgrade; any value other than `1` / `true` leaves it off with one warning on stderr.
 
 > **What `READ ONLY` does and does not cover.** A `BEGIN READ ONLY` transaction blocks writes through *this session* -- INSERT/UPDATE/DELETE, DDL, `nextval`/`setval`. It does not stop effects outside it. On read-only paths the server therefore refuses `SET`, `RESET`, `DO`, `CALL`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `LOAD`, `DISCARD`, `COPY`, `LOCK`, `VACUUM`, `ANALYZE`, `CLUSTER`, `REPACK` (PostgreSQL 19), `REINDEX`, `CHECKPOINT`, `LISTEN`, `UNLISTEN`, `NOTIFY`, cursor commands and transaction control by leading keyword, plus direct calls to `dblink*`, `set_config`, `pg_terminate_backend`, `pg_cancel_backend`, server-file and configuration functions (`pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `pg_reload_conf`, `pg_rotate_logfile`), WAL functions (`pg_switch_wal`, `pg_create_restore_point`, `pg_logical_emit_message`, `pg_log_standby_snapshot`), the backup functions (`pg_backup_start`, `pg_backup_stop`, and the PostgreSQL 14 names `pg_start_backup`, `pg_stop_backup`: a backup stays open on the pooled connection), `pg_promote`, `pg_wal_replay_pause`/`pg_wal_replay_resume`, statistics resets (`pg_stat_reset*`, `pg_stat_statements_reset`), the replication-slot functions that create, copy, drop, advance, sync or consume a slot (`pg_create_*_replication_slot`, `pg_copy_*_replication_slot`, `pg_drop_replication_slot`, `pg_replication_slot_advance`, `pg_sync_replication_slots`, `pg_logical_slot_get_changes`, `pg_logical_slot_get_binary_changes`; the `pg_replication_slots` view and the `peek` functions stay readable), `pg_replication_origin_advance` and `pg_replication_origin_session_setup` (creating or dropping an origin is transactional, so those stay callable), `lo_import`/`lo_export`, and the functions that run SQL passed as text: `query_to_xml*`, `ts_stat`/`ts_rewrite`, `crosstab`/`crosstab2`-`crosstab4`, `connectby` and `xpath_table`. A name counts as a call when `(` follows it and also when it follows a dot, since PostgreSQL runs `(arg).fn` as `fn(arg)`: a qualified column that happens to carry one of these names (`t.dblink_exec`) is refused too; write it without the qualifier. A `U&"..."` identifier is refused when it is called that way or carries a `UESCAPE` clause, because its escapes can spell any name. Those checks are cheap and bypassable ([what they cannot do](#what-this-server-cannot-enforce)), and with `ALLOW_WRITES=1` `pg_query` skips them. **The role is the control that bounds this tool.**
 
@@ -202,7 +223,7 @@ The bigger leverage is multi-tool reasoning. A few real workflows:
 | `pg_query` | Run a SQL query. Writes gated by the role in `DATABASE_URL` first, `ALLOW_WRITES` second. Supports parameterized queries via `params`. Every call runs inside a transaction, so statements PostgreSQL refuses in a transaction block (`VACUUM`, `CREATE INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY`, `CREATE DATABASE`, `ALTER SYSTEM`) cannot run through it even with `ALLOW_WRITES=1`; use `psql` or a migration tool. Result fields include `dataTypeName` (e.g. `int4`, `jsonb`) alongside `dataTypeID`. |
 | `pg_list_schemas` | List non-system schemas. |
 | `pg_list_tables` | List tables (and optionally views) in a schema with estimated row counts. Paginated via `limit`/`offset`. |
-| `pg_describe_table` | Kind, columns, PK, outgoing FKs, incoming FKs (`referenced_by`), CHECK / UNIQUE / EXCLUDE constraints, indexes, and partition parent/children for a relation. Generated and identity columns are flagged (`generated`, `identity`, `generation_expression`) so an agent doesn't try to write to them. Constraints carry `validated`, plus `enforced` / `has_period` on PG18+. |
+| `pg_describe_table` | Kind, table `comment` and column `comment` (from `obj_description` / `col_description`; null when none), columns, PK, outgoing FKs, incoming FKs (`referenced_by`), CHECK / UNIQUE / EXCLUDE constraints, indexes, and partition parent/children for a relation. Generated and identity columns are flagged (`generated`, `identity`, `generation_expression`) so an agent doesn't try to write to them. Constraints carry `validated`, plus `enforced` / `has_period` on PG18+. |
 | `pg_list_views` | List views and materialized views in a schema, including their SQL definitions. |
 | `pg_list_functions` | List functions, procedures, and aggregates in a schema with signatures and return types. |
 | `pg_list_extensions` | List installed extensions (pgvector, postgis, pg_stat_statements, etc.) with versions. |
@@ -221,6 +242,9 @@ The bigger leverage is multi-tool reasoning. A few real workflows:
 | `pg_replication_status` | Replication slots, connected replicas, current WAL position, and this server's WAL receiver (upstream status on a replica). |
 | `pg_advisor` | Rolled-up DBA lints in one call: sequence-exhaustion candidates (each sequence, ascending or descending, against the bound it is heading for, narrowed to the owning column's range when a `smallint` or `integer` column owns it -- the pre-PG10 SERIAL case; sequences the role cannot read are counted in `_warnings`), wraparound risk for both counters (per-database and per-table `age(relfrozenxid)` against `autovacuum_freeze_max_age`, and `mxid_age(relminmxid)` against `autovacuum_multixact_freeze_max_age` -- a lock-heavy workload can exhaust multixacts while xids look healthy; `triggered_by` says which), tables without a primary key, and (configurable) public tables with RLS disabled. The "what should I be looking at?" starting point. |
 | `pg_kill` | Cancel a running query or terminate a backend connection. Requires `ALLOW_WRITES=1`. |
+| `pg_show_settings` | PostgreSQL configuration diagnostics: `pg_settings` rows (value, unit, source, sourcefile / sourceline, `pending_restart`, context, bounds, enum values), matched by an ILIKE `pattern` on the GUC name (optionally only non-default), ordered by name and capped at `limit` (default 200; `truncated: true` when the cap cut rows -- PG19 has ~420 settings, so the default alone does not show every GUC), plus `file_errors` (rejected lines from `pg_file_settings`) and `hba_errors` (rejected lines from `pg_hba_file_rules`) when non-empty. `hba_errors[].rule_number` / `file_name` are PG16+ only (absent below 16). |
+| `pg_activity` | Live progress of maintenance in flight, from every `pg_stat_progress_*` view (vacuum, analyze, create_index, cluster, copy, base_backup, plus `repack` on PG19+ only -- absent below 19), with version-gated columns (`max_dead_tuple_bytes` etc. on PG17+, `delay_time` on PG18+, `mode` / `started_by` / `backup_type` on PG19+), plus a `waits` summary of sessions waiting grouped by wait event (idle and idle-in-transaction sessions, and background workers, excluded), with `pg_wait_events` descriptions on PG17+. |
+| `pg_server_stats` | Cluster-wide statistics, PG17+: `pg_stat_checkpointer` (PG18+ adds `num_done` / `slru_written`), and on PG19+ `pg_stat_lock`, `pg_stat_recovery` and `pg_stat_autovacuum_scores` (per-table autovacuum scores ordered by score). The PG19-only keys are absent below 19 rather than empty. Requires PostgreSQL 17+. |
 
 ## Configuration
 
@@ -243,6 +267,7 @@ Run with no argument, the command serves MCP on stdio. `postgres-mcp --help` (or
 | `POSTGRES_AUDIT_REDACT` | unset (off) | `1` or `true` logs each statement's first keyword plus a SHA-256 of its text instead of the SQL. `0`, `false` or `off` is the explicit off: full SQL is logged. Does not turn auditing on by itself. Any other value stops the server at startup, including an empty or whitespace-only one, even with auditing off. |
 | `POSTGRES_MCP_RUNTIME` | `auto` | Which JS runtime executes the server: `auto` (the newest [oam](https://oamjs.org) at 0.23.1 or newer, else Node), `oam` (the same, but exit with an error instead of falling back to Node), `node` (always Node -- launched with `oam run`, it hands off to Node on `PATH`; refused when `POSTGRES_MCP_SANDBOX` is on). Case-insensitive; any other value behaves like `auto`. See [Runtime](#runtime). |
 | `OAM_BIN` | unset | Path to an `oam` binary to use in preference to discovery, when it is 0.23.1 or newer. If it does not exist, is older, or will not run, the launcher says so on stderr and carries on with discovery. |
+| `POSTGRES_REQUIRE_APPROVAL` | unset (off) | `1` or `true` marks the three state-changing tools (`pg_query`, `pg_explain`, `pg_kill`) with `_meta["anthropic/requiresUserInteraction"] = true` in `tools/list`, so a client that honors the key prompts even when an allow-rule matches. `0`, `false`, `off` or an empty value leave it off quietly; any other value leaves it off with one warning on stderr. Case-insensitive. Passed through the sandbox. See [Per-tool gating in the host](#per-tool-gating-in-the-host). |
 | `POSTGRES_MCP_SANDBOX` | unset (off) | `1` or `true` runs the server under oam's `--permission` sandbox: filesystem and child processes denied, and TCP connections limited to the one host and port the pg driver connects to -- from `DATABASE_URL` (its `host=` and `port=` parameters win), else `PGHOST`/`PGPORT`, else `localhost:5432`, the driver's own order. `0`, `false` or `off` is the explicit off. Case-insensitive. Any other value stops the launcher at startup, including an empty or whitespace-only one: that is usually an `env` entry such as `"POSTGRES_MCP_SANDBOX": "${SANDBOX}"` whose variable is unset where your MCP client runs, and reading it as unset would run the server without the sandbox. Only a variable that is not set at all counts as unset. The sandbox never turns itself off quietly: when it cannot be applied -- `POSTGRES_MCP_RUNTIME=node`, no usable oam 0.23.1 or newer, an oam that fails to launch, or a database endpoint it cannot pin to one TCP host and port (a Unix socket, several hosts, a port outside 1-65535, a host that is not a plain DNS name or IP address, a `DATABASE_URL` that is not a readable `postgres://` URL) -- the launcher exits with a message naming the fix. With `DATABASE_URL` unset the server gets no network access at all and its tools report the missing variable. Per oam's changelog, `--permission` did not cover all of `fs` and `child_process` until 0.9.1, and the port grant was not exact until 0.15.0. oam does not gate DNS: sandboxed code can send DNS queries to any server it names (`dns.setServers`), so the sandbox limits which database the server can reach but is not an exfiltration boundary. A `--permission` or `--allow-*` flag in an inherited `NODE_OPTIONS` is removed from the sandboxed oam's environment, and that removal is the only guard: oam's list flags there add their entries to the ones the launcher passes on the command line instead of yielding to them, so one left in place would widen the grant. The file audit sink cannot open under the sandbox; use the stderr sink. Only the launcher (the package's `postgres-mcp` bin) applies the sandbox: the server started any other way -- `node dist/index.js`, `npm start`, an `oam compile` binary -- refuses to start while the variable is set to anything but an explicit off. See [Troubleshooting](#troubleshooting). |
 
 ### Supported Postgres versions
@@ -255,10 +280,10 @@ Newer server versions unlock extra fields rather than being required. Every vers
 
 | Server | What it adds |
 |--------|--------------|
-| PG16+ | `last_idx_scan` / `last_seq_scan` in the stats tools (index/table staleness rather than a bare counter), `pg_explain` `generic_plan` |
-| PG17+ | `pg_explain` `memory` and `serialize` |
-| PG18+ | Generated-column form (`stored` vs `virtual`), NOT NULL constraint validity, `conenforced` / `conperiod` constraint metadata in `pg_describe_table`, `relallfrozen` freeze coverage in `pg_advisor`. `BUFFERS` is on by default with `EXPLAIN ANALYZE` server-side |
-| PG19+ | Per-relation `stats_reset` in `pg_table_bloat`. On PG19 `standard_conforming_strings` is always on, so the startup check's warning about it cannot fire |
+| PG16+ | `last_idx_scan` / `last_seq_scan` in the stats tools (index/table staleness rather than a bare counter), `pg_explain` `generic_plan`, `pg_show_settings` `hba_errors[].rule_number` / `file_name` (from `pg_hba_file_rules`) |
+| PG17+ | `pg_explain` `memory` and `serialize`; `pg_server_stats` (`pg_stat_checkpointer`); `pg_activity` wait-event `description` from `pg_wait_events`, and the byte-based `pg_stat_progress_vacuum` counters (`max_dead_tuple_bytes` / `dead_tuple_bytes` / `num_dead_item_ids` / `indexes_total` / `indexes_processed`) replace the PG15-16 tuple columns; `tuples_skipped` in `pg_stat_progress_copy` |
+| PG18+ | Generated-column form (`stored` vs `virtual`), NOT NULL constraint validity, `conenforced` / `conperiod` constraint metadata in `pg_describe_table`, `relallfrozen` freeze coverage in `pg_advisor`. `BUFFERS` is on by default with `EXPLAIN ANALYZE` server-side; `pg_server_stats` checkpointer `num_done` / `slru_written`; `delay_time` in `pg_activity` vacuum / analyze |
+| PG19+ | Per-relation `stats_reset` in `pg_table_bloat`; `pg_server_stats` sections `lock` / `recovery` / `autovacuum_scores`; `pg_activity` `progress.repack` (`pg_stat_progress_repack`), vacuum `mode` / `started_by`, analyze `started_by`, base-backup `backup_type`. On PG19 `standard_conforming_strings` is always on, so the startup check's warning about it cannot fire |
 
 If the version probe fails, the server assumes the oldest supported shape rather than emitting SQL a server might reject.
 
@@ -270,7 +295,7 @@ The published `postgres-mcp` command is a small launcher that prefers the newest
 
 **Which oam.** Only oam 0.23.1 or newer -- the latest release -- is used. The launcher looks in the installed locations (`$OAM_INSTALL_DIR` when it is set, then `%LOCALAPPDATA%\oam\bin` and `~/.oam/bin` on Windows, `~/.oam/bin` elsewhere) and on `PATH`, asks every `oam` it finds for its version, and runs the newest; on a tie the installed copy wins. An older oam is passed over. On Windows only `oam.exe` counts; an `oam.cmd` / `oam.bat` shim is never run. The passed-over binaries and any shim are named on stderr only when no usable oam is found -- when a newer oam runs, nothing is printed about them. The fix printed then fits what was found: `oam self-update` for an oam that is too old, a check of the binary for one that would not run, and an install from [oamjs.org](https://oamjs.org) only when there was no oam at all. An `OAM_BIN` that cannot be used is always named whenever the launcher looks for an oam, even when a newer one then runs. When a host launches the command with `oam run` on oam 0.23.1 or newer, the server runs inside that oam with no second one -- except when `POSTGRES_MCP_SANDBOX` is on, which needs a freshly launched oam and exits with an error when none can be launched. A host oam older than 0.23.1 never serves the server itself: it hands off to the newest usable oam, else (without the sandbox) to Node on `PATH`, else exits with an error.
 
-**If you do have a usable oam,** the server runs under it. Verified equivalent on both runtimes: all 23 tools register, queries return identical rows and `dataTypeName` values, and the error paths match. oam supplies every `node:` builtin the driver needs, including `net`, `tls`, `crypto`, and `dns` (SCRAM auth and the extended query protocol both work).
+**If you do have a usable oam,** the server runs under it. Verified equivalent on both runtimes: all 26 tools register, queries return identical rows and `dataTypeName` values, and the error paths match. oam supplies every `node:` builtin the driver needs, including `net`, `tls`, `crypto`, and `dns` (SCRAM auth and the extended query protocol both work).
 
 **Startup cost, measured.** windows-arm64, 1.4 MB bundle, `postgres-mcp version` (full module init), every binary warmed first, mean of 12 runs:
 
@@ -330,6 +355,42 @@ postgres://user:pass@host:5432/db?sslmode=require&sslnegotiation=direct
 
 It is opt-in rather than a default because a PG16-or-older server will reject the connection outright, and the saving is one round trip per pooled connection -- worth it on a distant managed database, invisible on a local one.
 
+### Connecting over Tailscale
+
+A database that is only reachable on your tailnet needs no special mode -- `DATABASE_URL` just names a tailnet address, and postgres-mcp runs on the machine where the MCP client runs. This is the common way to point an agent at a private Postgres (a laptop, a home server, an RDS/VPC instance fronted by a subnet router) without exposing port 5432 to the internet.
+
+**1. Make the database reachable on the tailnet.**
+
+- On the same tailnet node as the database: `tailscale up`, and connect to the node's MagicDNS name (`db.tailXXXX.ts.net`) or its `100.x.y.z` address.
+- For a database in a private VPC (RDS, a cloud VM) that has no Tailscale of its own: run a **subnet router** on a node inside the VPC (`tailscale up --advertise-routes=10.0.0.0/16`), approve the route in the admin console, and use the database's private address as the host.
+- Do **not** use Tailscale Funnel for a database port. Funnel publishes to the public internet; the tailnet is the boundary here.
+
+**2. Point `DATABASE_URL` at the tailnet host.**
+
+```json
+"env": {
+  "DATABASE_URL": "postgres://mcp_reader:password@db.tailXXXX.ts.net:5432/app?sslmode=require"
+}
+```
+
+MagicDNS names (`*.ts.net`) are plain ASCII DNS names, so the [oam sandbox](#runtime) accepts them as-is when `POSTGRES_MCP_SANDBOX=1` pins the connection to one host and port. The sandbox does not gate DNS, so it limits which host the server can dial, not which names it can resolve.
+
+**3. Gate it in the tailnet ACL.** Only the devices that should run the agent need port 5432 on the database:
+
+```jsonc
+{
+  "acls": [
+    { "action": "accept", "src": ["tag:laptop"], "dst": ["tag:db:5432"] }
+  ],
+  "tagOwners": {
+    "tag:db": ["autogroup:admin"],
+    "tag:laptop": ["autogroup:admin"]
+  }
+}
+```
+
+That ACL is the network half of the boundary; the role in `DATABASE_URL` ([Configuring access](#configuring-access)) is still the database half. For diagnosing the tailnet itself (devices, ACLs, DNS), the separate [`@yawlabs/tailscale-mcp`](https://www.npmjs.com/package/@yawlabs/tailscale-mcp) server exposes the Tailscale admin API.
+
 ### Audit logging
 
 Off by default. Turn it on in the `env` block with `POSTGRES_AUDIT_LOG=stderr`, or with `POSTGRES_AUDIT_LOG_FILE` alone:
@@ -378,7 +439,7 @@ The server then writes one JSON line per audited statement. Two captured from Po
 - **Which backend `pg_kill` signalled.** Each signal writes one line -- `tool: "pg_kill"`, `source: "internal"`, `params: 1`, and `sql` either `SELECT pg_cancel_backend($1) AS signaled` or `SELECT pg_terminate_backend($1) AS signaled` -- but the pid is a bound parameter, so only its count is logged (PostgreSQL's own log can record the value; see the end of this section). If the target was one of this server's own statements and the signal took effect, that statement writes its own `ok: false` line (normally `sqlstate` `57014` for a cancel and `57P01` for a terminate), and `ts` is all that pairs the two. Measured against local servers over loopback TCP, the target's line usually carried the same millisecond as the `pg_kill` line or the next, and terminating a CPU-bound target took up to a few hundred milliseconds; a target that is slow to reach an interrupt check can take longer still. The target's line is normally the later of the two, occasionally the earlier. Treat closeness as evidence, not proof: a statement timeout writes `57014` too. Under `POSTGRES_AUDIT_REDACT` both modes read `sqlKeyword` `SELECT`, so tell a cancel from a terminate by hashing the two texts above -- the exact text with no trailing newline, single-quoted in a shell so that `$1` survives.
 - **Whether a `pg_kill` signal took effect.** `ok` describes `pg_kill`'s own statement, and the `signaled` value it returned is not logged. `ok: true` covers a signal that landed, a pid that is not a backend (postgres answers `false`), and a cancel that changed nothing: postgres answers `true` once the signal is sent, not once it has taken effect, and a session that is idle in a transaction, for one, ignores it. `ok: false` with `42501` is a refusal: the role may not signal that backend. `ok: false` with `57014` or `57P01` on the `pg_kill` line itself means `pg_kill`'s own statement was cancelled or terminated, as happens when the pid names the connection `pg_kill` is running on; after such a terminate that backend is gone, even though the line reads `ok: false`. A call refused for want of `ALLOW_WRITES=1` sends nothing and writes nothing.
 - The scaffolding around agent SQL (`BEGIN READ ONLY`, the `pg_backend_pid()` lookup, the row-cap savepoint and cursor, the closing `COMMIT` / `ROLLBACK`, the `DISCARD ALL` session reset), the `pg_type` lookup behind `dataTypeName`, and the `hypopg_create_index` / `hypopg_reset` calls behind `pg_explain`'s `hypothetical_indexes`. None of these gets a line of its own. A `BEGIN`, a savepoint or a `hypopg_create_index` that fails does show, on the statement's own `ok: false` line (see `ok` above), because the statement is never sent, and so does a `pg_query` write's failing `COMMIT`; a `pg_type` lookup that fails does not, because the statement already ran and the lookup only decorates its result. `pg_index_advisor` is the exception: everything it sends is logged, including its transaction control and the `EXPLAIN` of each workload statement. The server-version probe some tools run first, `SELECT current_setting('server_version_num') AS v`, is an ordinary `internal` line: once per successful reading, which is then cached for the life of the process (calls that race the first reading share it), and on every probing call while the server is unreachable, since a failure is not cached.
-- The statement a call never got as far as composing. Every tool records a refused connection as the `ok: false` line of the first statement it was about to send, under its own `tool`, with `sqlstate` holding the Node error code or absent for a connect timeout: the agent's SQL for `pg_query` and `pg_readonly`; for `pg_explain` the `EXPLAIN` itself, unless a version-floored option (`settings`, `wal`, `generic_plan`, `memory`, `serialize`, `buffers` without `analyze`) or `hypothetical_indexes` was passed, when the line is the version probe's or the HypoPG check's and the `EXPLAIN`, composed only after them, is not on it; the signal statement for `pg_kill`; and the version probe or the first catalog query for the rest, including the tools that share one connection across several queries (`pg_describe_table`, `pg_health`, `pg_advisor`, `pg_replication_status`, `pg_seq_scan_tables`, `pg_unused_indexes`, `pg_io_stats`), whose first query is the one that checks the connection out.
+- The statement a call never got as far as composing. Every tool records a refused connection as the `ok: false` line of the first statement it was about to send, under its own `tool`, with `sqlstate` holding the Node error code or absent for a connect timeout: the agent's SQL for `pg_query` and `pg_readonly`; for `pg_explain` the `EXPLAIN` itself, unless a version-floored option (`settings`, `wal`, `generic_plan`, `memory`, `serialize`, `buffers` without `analyze`) or `hypothetical_indexes` was passed, when the line is the version probe's or the HypoPG check's and the `EXPLAIN`, composed only after them, is not on it; the signal statement for `pg_kill`; and the version probe or the first catalog query for the rest, including the tools that share one connection across several queries (`pg_describe_table`, `pg_health`, `pg_advisor`, `pg_replication_status`, `pg_seq_scan_tables`, `pg_unused_indexes`, `pg_io_stats`, `pg_show_settings`, `pg_activity`, `pg_server_stats`), whose first query is the one that checks the connection out.
 
 PostgreSQL's own logging is the complete server-side record: `log_statement = 'all'` records every statement that reaches execution, and `log_min_error_statement`, at its default `error`, adds statements that fail earlier. It also records exactly what this trail keeps out -- bound parameter values and full error messages.
 
@@ -409,6 +470,12 @@ PostgreSQL's own logging is the complete server-side record: `log_statement = 'a
 **Connection pool exhaustion with PgBouncer transaction mode or pglite-socket** - These backends don't support concurrent queries on a single connection. Set `POSTGRES_POOL_MAX=1` in the env block.
 
 **First query is slow, subsequent queries are fast** - Expected. The pg driver lazily establishes the first connection; subsequent queries reuse the pool.
+
+**`pg_server_stats` says `requires PostgreSQL 17 or newer`** - `pg_stat_checkpointer` (and the PG19 views `pg_stat_lock`, `pg_stat_recovery`, `pg_stat_autovacuum_scores`) do not exist before 17; there is nothing to install. Use the checkpointer columns still in `pg_stat_bgwriter` on older servers, and `pg_activity` / `pg_health` for the rest. If the message says the version could not be determined, the probe failed -- retry once before concluding the server is too old.
+
+**`pg_server_stats` / `pg_activity` return fewer keys than the docs list** - That is the version gate: `lock`, `recovery`, `autovacuum_scores` and `progress.repack` are ABSENT below PostgreSQL 19, `description` in `waits` and the byte-based vacuum counters below 17, `delay_time` below 18. Check `server_version_num` in the response to confirm.
+
+**`POSTGRES_REQUIRE_APPROVAL=yes is not 1 or true, so it is NOT enabled`** - The forced-approval opt-in only turns on for `1` or `true` (trimmed, any case). `0`, `false`, `off` and empty stay off quietly; any other value leaves it off with this one line on stderr rather than reading as on.
 
 ## Development
 

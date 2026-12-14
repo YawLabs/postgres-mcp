@@ -316,16 +316,19 @@ export const adminTools = [
         relation: string | null;
         lock_type: string;
       }>(
+        // Both durations are round()ed rather than cast to numeric(10, 2):
+        // that cast raises 22003 at 10^8 seconds (3.2 years), and one such
+        // blocker would cost the whole locks list (same fix as pg_health).
         `SELECT
            blocked.pid AS blocked_pid,
            blocked.usename AS blocked_user,
            blocked.query AS blocked_query,
-           EXTRACT(EPOCH FROM (now() - blocked.query_start))::numeric(10, 2)::float8 AS blocked_duration_seconds,
+           round(EXTRACT(EPOCH FROM (now() - blocked.query_start))::numeric, 2)::float8 AS blocked_duration_seconds,
            blocking.pid AS blocking_pid,
            blocking.usename AS blocking_user,
            blocking.query AS blocking_query,
            blocking.state AS blocking_state,
-           EXTRACT(EPOCH FROM (now() - blocking.query_start))::numeric(10, 2)::float8 AS blocking_duration_seconds,
+           round(EXTRACT(EPOCH FROM (now() - blocking.query_start))::numeric, 2)::float8 AS blocking_duration_seconds,
            -- Both branches below resolve a pg_class OID against the CURRENT
            -- database's catalog, but pg_locks is CLUSTER-WIDE: bl.relation can
            -- be an OID from a database this connection is not attached to, and
@@ -819,14 +822,17 @@ export const adminTools = [
             flush_lag_seconds: number | null;
             replay_lag_seconds: number | null;
           }>(
+            // Lag columns are round()ed rather than cast to numeric(10, 2):
+            // that cast raises 22003 at 10^8 seconds (3.2 years), and a single
+            // stale standby would cost the whole replicas list.
             `SELECT
                application_name,
                client_addr::text AS client_addr,
                state,
                sync_state,
-               EXTRACT(EPOCH FROM write_lag)::numeric(10, 2)::float8 AS write_lag_seconds,
-               EXTRACT(EPOCH FROM flush_lag)::numeric(10, 2)::float8 AS flush_lag_seconds,
-               EXTRACT(EPOCH FROM replay_lag)::numeric(10, 2)::float8 AS replay_lag_seconds
+               round(EXTRACT(EPOCH FROM write_lag)::numeric, 2)::float8 AS write_lag_seconds,
+               round(EXTRACT(EPOCH FROM flush_lag)::numeric, 2)::float8 AS flush_lag_seconds,
+               round(EXTRACT(EPOCH FROM replay_lag)::numeric, 2)::float8 AS replay_lag_seconds
              FROM pg_catalog.pg_stat_replication
              ORDER BY application_name`,
           ),
@@ -871,7 +877,7 @@ export const adminTools = [
                latest_end_time::text AS latest_end_time,
                last_msg_send_time::text AS last_msg_send_time,
                last_msg_receipt_time::text AS last_msg_receipt_time,
-               EXTRACT(EPOCH FROM (now() - last_msg_receipt_time))::numeric(10, 2)::float8 AS last_msg_receipt_age_seconds
+               round(EXTRACT(EPOCH FROM (now() - last_msg_receipt_time))::numeric, 2)::float8 AS last_msg_receipt_age_seconds
              FROM pg_catalog.pg_stat_wal_receiver`,
           ),
         ]);

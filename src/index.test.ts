@@ -299,7 +299,14 @@ describe("CLI: MCP stdio handshake with no args", () => {
             title?: string;
             description?: string;
             inputSchema?: unknown;
-            annotations?: { title?: string };
+            outputSchema?: { type?: string; properties?: Record<string, unknown> };
+            annotations?: {
+              title?: string;
+              readOnlyHint?: boolean;
+              destructiveHint?: boolean;
+              idempotentHint?: boolean;
+              openWorldHint?: boolean;
+            };
           }[];
         };
       };
@@ -321,6 +328,19 @@ describe("CLI: MCP stdio handshake with no args", () => {
       for (const tool of tools) {
         assert.equal(typeof tool.description, "string");
         assert.ok(tool.inputSchema, `${tool.name} advertised no inputSchema`);
+        // README Trust signals claims outputSchema + structuredContent and all
+        // four hints are verified over the wire, not just in source -- assert
+        // it here so the claim stays true. outputSchema must convert to a JSON
+        // Schema object (zod 4 throws on types it cannot represent, which would
+        // take down tools/list for the whole server).
+        assert.equal(tool.outputSchema?.type, "object", `${tool.name} advertised no outputSchema object`);
+        for (const hint of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]) {
+          assert.equal(
+            typeof tool.annotations?.[hint as keyof NonNullable<typeof tool.annotations>],
+            "boolean",
+            `${tool.name} advertised no boolean ${hint}`,
+          );
+        }
       }
       // The registerTool migration emits the display name in BOTH places on
       // purpose: `title` is where the current spec puts it, `annotations.title`
@@ -400,7 +420,20 @@ function spawnServer(overlay: Record<string, string | undefined> = {}): ChildPro
 
 interface ToolsListResponse {
   error?: { code: number; message: string };
-  result?: { tools?: { name: string; title?: string; annotations?: { title?: string } }[] };
+  result?: {
+    tools?: {
+      name: string;
+      title?: string;
+      outputSchema?: { type?: string };
+      annotations?: {
+        title?: string;
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+        openWorldHint?: boolean;
+      };
+    }[];
+  };
 }
 
 describe("CLI: MCP stdio handshake with a 2026-07-28 client", () => {
@@ -434,6 +467,16 @@ describe("CLI: MCP stdio handshake with a 2026-07-28 client", () => {
       for (const tool of tools) {
         assert.equal(typeof tool.title, "string", `${tool.name} advertised no top-level title`);
         assert.equal(tool.title, tool.annotations?.title, `${tool.name}: title and annotations.title disagree`);
+        // Same wire contract as the legacy handshake above: outputSchema and
+        // the four hints must survive on this era too.
+        assert.equal(tool.outputSchema?.type, "object", `${tool.name} advertised no outputSchema object`);
+        for (const hint of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]) {
+          assert.equal(
+            typeof tool.annotations?.[hint as keyof NonNullable<typeof tool.annotations>],
+            "boolean",
+            `${tool.name} advertised no boolean ${hint}`,
+          );
+        }
       }
     } finally {
       child.kill("SIGKILL");
@@ -457,6 +500,125 @@ describe("CLI: MCP stdio handshake with a 2026-07-28 client", () => {
 
       assert.equal(discovered.error, undefined, `server/discover was rejected: ${JSON.stringify(discovered.error)}`);
       assert.ok(discovered.result?.supportedVersions, "server/discover answered without supportedVersions");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// POSTGRES_REQUIRE_APPROVAL: the opt-in that marks the three state-changing
+// tools with _meta["anthropic/requiresUserInteraction"] = true. Pinned over
+// the wire because the meta only exists in the tools/list payload -- the unit
+// tests in approval.test.ts cover the parse rule and the set, not the wiring.
+// ─────────────────────────────────────────────────────────────────────────
+
+interface ToolMetaResponse {
+  error?: { code: number; message: string };
+  result?: { tools?: { name: string; _meta?: Record<string, unknown> }[] };
+}
+
+describe("CLI: POSTGRES_REQUIRE_APPROVAL=1 marks state-changing tools for approval", () => {
+  it("adds _meta.anthropic/requiresUserInteraction to pg_query, pg_explain and pg_kill only", async () => {
+    const child = spawnServer({ POSTGRES_REQUIRE_APPROVAL: "1" });
+    try {
+      const banner = await waitForBanner(child);
+      assert.match(banner, /forced approval on state-changing tools/);
+      const listed = (await rpc(child, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: { ...MODERN_ENVELOPE },
+      })) as ToolMetaResponse;
+      assert.equal(listed.error, undefined, JSON.stringify(listed.error));
+      const tools = listed.result?.tools ?? [];
+      const marked = tools.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
+      assert.deepEqual(marked.sort(), ["pg_explain", "pg_kill", "pg_query"]);
+      for (const tool of tools) {
+        if (marked.includes(tool.name)) continue;
+        assert.equal(tool._meta?.["anthropic/requiresUserInteraction"], undefined, `${tool.name} must not be marked`);
+      }
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("off by default: no tool carries the key and the banner says nothing about approval", async () => {
+    const child = spawnServer({ POSTGRES_REQUIRE_APPROVAL: undefined });
+    try {
+      const banner = await waitForBanner(child);
+      assert.doesNotMatch(banner, /forced approval/);
+      const listed = (await rpc(child, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: { ...MODERN_ENVELOPE },
+      })) as ToolMetaResponse;
+      const tools = listed.result?.tools ?? [];
+      assert.ok(tools.length >= 15);
+      for (const tool of tools) {
+        assert.equal(tool._meta?.["anthropic/requiresUserInteraction"], undefined, `${tool.name} must not be marked`);
+      }
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("a value that is not 1 or true leaves it off and warns once on stderr", async () => {
+    const child = spawnServer({ POSTGRES_REQUIRE_APPROVAL: "yes" });
+    try {
+      const banner = await waitForBanner(child);
+      assert.match(
+        banner,
+        /POSTGRES_REQUIRE_APPROVAL="yes" is not 1 or true, so it is NOT enabled\. No tool is marked as requiring approval\./,
+      );
+      const listed = (await rpc(child, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: { ...MODERN_ENVELOPE },
+      })) as ToolMetaResponse;
+      const marked = (listed.result?.tools ?? []).filter(
+        (t) => t._meta?.["anthropic/requiresUserInteraction"] === true,
+      );
+      assert.deepEqual(marked, []);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  it("a legacy-era client (2024-11-05, no envelope) sees the same marks", async () => {
+    const child = spawnServer({ POSTGRES_REQUIRE_APPROVAL: "1" });
+    try {
+      await waitForBanner(child);
+      await rpc(child, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "coverage-test", version: "0" },
+        },
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+      const listed = (await rpc(child, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+      })) as ToolMetaResponse;
+      assert.equal(listed.error, undefined, JSON.stringify(listed.error));
+      const tools = listed.result?.tools ?? [];
+      const marked = tools.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
+      assert.deepEqual(marked.sort(), ["pg_explain", "pg_kill", "pg_query"]);
+      for (const tool of tools) {
+        if (marked.includes(tool.name)) continue;
+        assert.equal(
+          "anthropic/requiresUserInteraction" in (tool._meta ?? {}),
+          false,
+          `${tool.name} must not carry the approval meta key`,
+        );
+      }
     } finally {
       child.kill("SIGKILL");
     }
@@ -2352,6 +2514,17 @@ describe("oam sandbox --allow-env allowlist", () => {
     const read = new Set<string>();
     for (const m of bundleSrc.matchAll(/process\.env\.([A-Za-z_][A-Za-z0-9_]*)/g)) read.add(m[1]);
     for (const m of bundleSrc.matchAll(/process\.env\[["']([A-Za-z_][A-Za-z0-9_]*)["']\]/g)) read.add(m[1]);
+    // A read through a parameter defaulted to process.env -- `function f(env = process.env)`
+    // followed by `env.POSTGRES_REQUIRE_APPROVAL` (approval.ts) -- never spells
+    // `process.env.NAME`, so the two patterns above miss it and dropping the var
+    // from SANDBOX_ENV would pass silently while the sandbox strips the opt-in.
+    // Restricted to identifier.MEMBER on the documented config names, so a name
+    // in prose or an error message cannot match.
+    for (const m of bundleSrc.matchAll(
+      /\b[A-Za-z_$][\w$]*\.(POSTGRES_[A-Za-z0-9_]+|ALLOW_WRITES|DATABASE_URL|PGCONNECT_TIMEOUT|PGSSLMODE)\b/g,
+    )) {
+      read.add(m[1]);
+    }
 
     // A name passed to a helper as a string. Only a WHOLE literal counts, so a
     // name mentioned inside an error message is not picked up.
@@ -2368,6 +2541,10 @@ describe("oam sandbox --allow-env allowlist", () => {
     );
     assert.ok(ours.length > 0, "found no config env reads in the bundle -- scan is broken");
     assert.ok(ours.includes("DATABASE_URL"), "the scan no longer sees DATABASE_URL -- it is broken");
+    assert.ok(
+      ours.includes("POSTGRES_REQUIRE_APPROVAL"),
+      "the scan no longer sees POSTGRES_REQUIRE_APPROVAL -- it is broken",
+    );
     assert.deepEqual(
       LAUNCHER_ONLY_ENV.filter((n) => allowed.has(n)),
       [],

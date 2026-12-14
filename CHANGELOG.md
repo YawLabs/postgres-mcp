@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`pg_activity`** -- live progress of maintenance operations in flight, from every `pg_stat_progress_*` view
+  (vacuum, analyze, create_index, cluster, copy, base_backup; `repack` on PostgreSQL 19+ only), with the
+  version-gated columns selected only where they exist (PG15-16 `max_dead_tuples` / `num_dead_tuples` vs the
+  PG17+ byte-based counters; PG18+ `delay_time`; PG19+ vacuum `mode` / `started_by`, analyze `started_by`,
+  base-backup `backup_type`), plus a cluster-wide `waits` summary grouped by (`wait_event_type`, `wait_event`)
+  with `pg_wait_events` descriptions on PG17+. Idle sessions (`state = 'idle'` and `state LIKE 'idle in
+  transaction%'`, both waiting on `ClientRead`) and background workers (state NULL, e.g.
+  `Activity/IoWorkerMain`) are excluded so the list is real waits, not the server's idle baseline.
+- **`pg_server_stats`** -- cluster-wide statistics, PostgreSQL 17+: `pg_stat_checkpointer` (PG18+ adds
+  `num_done` / `slru_written`), and on PG19+ `pg_stat_lock`, `pg_stat_recovery` (null on a primary) and
+  `pg_stat_autovacuum_scores` (per-table autovacuum scores, ordered by score DESC, user schemas by default).
+  The PG19-only keys are ABSENT below 19 rather than empty. Refuses below 17 with a message naming the server
+  version, and reports a failed version probe as the connection problem instead of "too old".
+- **`pg_show_settings`** -- `pg_settings` rows (value, unit, source, sourcefile / sourceline,
+  `pending_restart`, context, bounds, enum values) matched by an ILIKE `pattern` on the GUC name, optionally
+  only non-default, ordered by name and capped at `limit` (default 200). The query fetches `limit + 1` rows so
+  the cap is measured, and `truncated: true` is set when it cut rows -- PG19 has ~420 settings, so the default
+  alone silently dropped `work_mem` / `max_connections` / `shared_buffers` (caught in review). Plus
+  `file_errors` (rejected lines from `pg_file_settings`) and `hba_errors` (rejected lines from
+  `pg_hba_file_rules`) when non-empty. `hba_errors[].rule_number` / `file_name` are PG16+ only
+  (pg_hba_file_rules gained them in PostgreSQL 16; naming them on PG15 is a 42703 that lost the whole
+  hba section -- caught by the PG15 integration run and now version-gated, absent below 16).
+- **`pg_describe_table` reports table and column comments** -- `comment` (top-level, from `obj_description`)
+  and a per-column `comment` (from `col_description`); null when none. No version gate: both exist on every
+  supported server.
+- **`POSTGRES_REQUIRE_APPROVAL=1`** (opt-in) marks the tools whose `readOnlyHint` is false -- currently
+  `pg_query`, `pg_explain` and `pg_kill` -- with `_meta["anthropic/requiresUserInteraction"] = true` in
+  `tools/list`, so a client that honors the key prompts even when an allow-rule matches. The set is derived
+  from the annotation, not a name list, so a new non-read-only tool joins it automatically. `1` / `true`
+  (trimmed, any case) enable it; any other value leaves it off with one warning on stderr. Passed through the
+  sandbox `--allow-env` list.
+- README: a **"Connecting over Tailscale"** section (MagicDNS / `100.x` host, subnet router for private VPCs,
+  ACL snippet, never Funnel a database port, sandbox-pin note), a **Trust signals** section, and the
+  `POSTGRES_REQUIRE_APPROVAL` / `pg_activity` / `pg_server_stats` / `pg_show_settings` documentation.
+- `server.json` declares `environmentVariables` (`DATABASE_URL` required + secret, `ALLOW_WRITES`,
+  `POSTGRES_REQUIRE_APPROVAL`), so a registry-driven install knows the connection string is required.
+
+### Fixed
+- **`pg_index_advisor` schema-qualifies `pg_stat_statements`.** It read the view bare while `pg_top_queries`
+  already resolved `extnamespace`; on a server where the extension lives off the role's `search_path`
+  (`CREATE EXTENSION pg_stat_statements SCHEMA monitoring;`) the advisor failed with 42P01.
+- **`pg_inspect_locks` and `pg_replication_status` no longer overflow on long durations.** Their
+  `EXTRACT(EPOCH FROM ...)::numeric(10, 2)` casts raise 22003 at 10^8 seconds (~3.2 years), failing the whole
+  call; they now `round(EXTRACT(EPOCH FROM ...)::numeric, 2)::float8`, the same fix `pg_health` already had.
+
 ### Changed
 - **`release.sh` lets only a classic PAT (`ghp_`) through the MCP Registry pre-flight**, as every YawLabs release script
   now does: a fine-grained `github_pat_` logs in but cannot be relied on to read the org roles the

@@ -17,7 +17,28 @@
       "version": "0.15.1",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "environmentVariables": [
+        {
+          "name": "DATABASE_URL",
+          "description": "PostgreSQL connection string (e.g. postgres://user:password@host:5432/dbname). Use a least-privilege role; the role, not this server, is the security boundary.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "ALLOW_WRITES",
+          "description": "Set to 1 to let pg_query run writes and pg_kill signal backends. Leave unset for read-only (the default).",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "POSTGRES_REQUIRE_APPROVAL",
+          "description": "Set to 1 to mark pg_query, pg_explain and pg_kill with _meta anthropic/requiresUserInteraction so clients prompt even on an allow-rule.",
+          "isRequired": false,
+          "format": "string"
+        }
+      ]
     }
   ]
 }

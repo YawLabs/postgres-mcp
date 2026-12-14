@@ -61,6 +61,7 @@ type DescribedColumn = {
   generation_expression: string | null;
   generated: string | null;
   identity: string | null;
+  comment: string | null;
   not_null_validated?: boolean;
 };
 
@@ -102,6 +103,7 @@ type DescribedReferencedBy = {
 
 type DescribedTable = {
   kind: string;
+  comment: string | null;
   columns: DescribedColumn[];
   primary_key: string[];
   foreign_keys: DescribedForeignKey[];
@@ -760,6 +762,83 @@ describe("integration: schema tools", { skip: !integrationEnabled() }, () => {
           `not_null_validated must be ABSENT below PG18 (server_version_num=${version}), got: ${priceKeys}`,
         );
       }
+    });
+
+    // Table and column comments come from pg_description via obj_description /
+    // col_description, both NULL when no COMMENT ON exists -- so the key is
+    // present as null, never absent. The fixture tables carry no comments, so
+    // the null branch is asserted first and the comment is then set on a
+    // fixture table and removed again, leaving the schema as other tests found
+    // it.
+    it("returns null comments when none exist, and real COMMENT ON text when they do", async () => {
+      const plain = await describeFixtureTable("posts");
+      assert.equal(plain.comment, null, "an uncommented table must report comment: null");
+      for (const col of plain.columns) {
+        const keys = Object.keys(col).join(", ");
+        assert.ok("comment" in col, `${col.name}: comment key missing, got keys: ${keys}`);
+        assert.equal(col.comment, null, `${col.name}: an uncommented column must report comment: null`);
+      }
+
+      const tableComment = "integration test table comment";
+      const columnComment = "integration test column comment";
+      const set = await runInternal(
+        `COMMENT ON TABLE ${FIXTURE_SCHEMA}.posts IS '${tableComment}';` +
+          ` COMMENT ON COLUMN ${FIXTURE_SCHEMA}.posts.title IS '${columnComment}'`,
+      );
+      assert.equal(set.ok, true, `COMMENT ON failed: ${set.error}`);
+      try {
+        const commented = await describeFixtureTable("posts");
+        assert.equal(commented.comment, tableComment);
+        assert.equal(column(commented, "title").comment, columnComment);
+        // Control on the same fetch: a column without a comment still reads null.
+        assert.equal(column(commented, "body").comment, null);
+      } finally {
+        await runInternal(
+          `COMMENT ON TABLE ${FIXTURE_SCHEMA}.posts IS NULL;` +
+            ` COMMENT ON COLUMN ${FIXTURE_SCHEMA}.posts.title IS NULL`,
+        );
+      }
+
+      const restored = await describeFixtureTable("posts");
+      assert.equal(restored.comment, null, "cleanup should restore the uncommented state");
+    });
+
+    // Comments on a VIEW: COMMENT ON VIEW / COMMENT ON COLUMN on the view's
+    // column take a different statement form than a table's, and on a real
+    // server the view path also pins that pg_describe_table reports kind
+    // 'view' while still reading obj_description / col_description for the
+    // relation (relkind 'v', not just 'r'). Same set-then-clean-up shape as
+    // the table test above so the fixture schema is left as found.
+    it("returns null comments when a view has none, and real COMMENT ON VIEW text when it does", async () => {
+      const plain = await describeFixtureTable("user_post_counts");
+      assert.equal(plain.kind, "view", "user_post_counts is a view, not a table");
+      assert.equal(plain.comment, null, "an uncommented view must report comment: null");
+      for (const col of plain.columns) {
+        assert.equal(col.comment, null, `${col.name}: an uncommented view column must report comment: null`);
+      }
+
+      const viewComment = "integration test view comment";
+      const columnComment = "integration test view column comment";
+      const set = await runInternal(
+        `COMMENT ON VIEW ${FIXTURE_SCHEMA}.user_post_counts IS '${viewComment}';` +
+          ` COMMENT ON COLUMN ${FIXTURE_SCHEMA}.user_post_counts.post_count IS '${columnComment}'`,
+      );
+      assert.equal(set.ok, true, `COMMENT ON VIEW failed: ${set.error}`);
+      try {
+        const commented = await describeFixtureTable("user_post_counts");
+        assert.equal(commented.comment, viewComment);
+        assert.equal(column(commented, "post_count").comment, columnComment);
+        // Control on the same fetch: a column without a comment still reads null.
+        assert.equal(column(commented, "email").comment, null);
+      } finally {
+        await runInternal(
+          `COMMENT ON VIEW ${FIXTURE_SCHEMA}.user_post_counts IS NULL;` +
+            ` COMMENT ON COLUMN ${FIXTURE_SCHEMA}.user_post_counts.post_count IS NULL`,
+        );
+      }
+
+      const restored = await describeFixtureTable("user_post_counts");
+      assert.equal(restored.comment, null, "cleanup should restore the uncommented view state");
     });
   });
 

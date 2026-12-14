@@ -13,7 +13,7 @@ import {
 import { assertReadOnlyStatement, GuardError } from "../sql-guard.js";
 import { warningsField } from "./output.js";
 import { identSchema } from "./params.js";
-import { compareVersions } from "./stats.js";
+import { compareVersions, statementsRelation } from "./stats.js";
 
 /**
  * The runner `withSharedClient` hands its callback. Derived from the helper's
@@ -1408,8 +1408,8 @@ export const indexAdvisorTools = [
       if (providedStatements) {
         for (const sql of providedStatements) workload.push({ sql, weight: 1, calls: "1" });
       } else {
-        const versionRes = await runInternal<{ version: string }>(
-          `SELECT extversion AS version FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements'`,
+        const versionRes = await runInternal<{ version: string; schema?: string | null }>(
+          `SELECT extversion AS version, extnamespace::regnamespace::text AS schema FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements'`,
         );
         if (!versionRes.ok) return versionRes;
         if (!versionRes.data || versionRes.data.length === 0) {
@@ -1422,8 +1422,11 @@ export const indexAdvisorTools = [
           };
         }
         // Column names changed in pg_stat_statements 1.8 (PostgreSQL 13):
-        // total_time became total_exec_time. Same probe pg_top_queries does.
+        // total_time became total_exec_time. Same probe pg_top_queries does --
+        // version AND install schema, so the view is reachable even when its
+        // schema is not on the role's search_path.
         const extVersion = versionRes.data[0]?.version ?? "0";
+        const extSchema = versionRes.data[0]?.schema;
         const totalCol = compareVersions(extVersion, "1.8") >= 0 ? "total_exec_time" : "total_time";
         // `query` is NULL when pg_stat_statements lost its external query-text
         // file (garbage-collected or reset under it), and the literal
@@ -1434,7 +1437,7 @@ export const indexAdvisorTools = [
         // the top-N slots the caller asked for.
         const topRes = await runInternal<{ query: string | null; calls: string }>(
           `SELECT query, calls::text AS calls
-             FROM pg_stat_statements
+             FROM ${statementsRelation(extSchema, "pg_stat_statements")}
             WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
               AND calls > 0
               AND query IS NOT NULL

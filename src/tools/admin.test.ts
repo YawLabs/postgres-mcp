@@ -1262,6 +1262,30 @@ describe("pg_replication_status wal_receiver (stubbed connect, no live DB)", () 
     assert.doesNotMatch(sql, /conninfo/);
   });
 
+  // Lag / age columns are round()ed rather than cast to numeric(10, 2): that
+  // cast raises 22003 at 10^8 seconds (3.2 years), and one stale standby or
+  // silent receiver would cost the whole section (same fix as pg_health).
+  it("rounds lag and age columns instead of casting to numeric(10, 2)", async () => {
+    installStub([]);
+    await pgReplicationStatus.handler();
+    const replicasSql = seen.find((s) => s.includes("pg_stat_replication")) ?? "";
+    const receiverSql = seen.find((s) => s.includes("pg_stat_wal_receiver")) ?? "";
+    assert.ok(replicasSql.length > 0, "the pg_stat_replication query should run");
+    assert.ok(receiverSql.length > 0, "the pg_stat_wal_receiver query should run");
+    for (const col of ["write_lag", "flush_lag", "replay_lag"]) {
+      assert.match(
+        replicasSql,
+        new RegExp(`round\\(EXTRACT\\(EPOCH FROM ${col}\\)::numeric, 2\\)::float8 AS ${col}_seconds`),
+      );
+    }
+    assert.match(
+      receiverSql,
+      /round\(EXTRACT\(EPOCH FROM \(now\(\) - last_msg_receipt_time\)\)::numeric, 2\)::float8 AS last_msg_receipt_age_seconds/,
+    );
+    assert.doesNotMatch(replicasSql, /numeric\(10, 2\)/);
+    assert.doesNotMatch(receiverSql, /numeric\(10, 2\)/);
+  });
+
   it("a redacted receiver row passes the outputSchema and says why it is null", async () => {
     installStub([REDACTED_RECEIVER]);
     const res = (await pgReplicationStatus.handler()) as {
@@ -1343,6 +1367,28 @@ describe("pg_inspect_locks (blocked, blocking) pairs (stubbed pool, no live DB)"
     assert.match(seen, /JOIN LATERAL \(SELECT DISTINCT unnest\(pg_blocking_pids\(bl\.pid\)\)\) AS bpid\(pid\) ON TRUE/);
     assert.doesNotMatch(seen, /JOIN LATERAL unnest\(pg_blocking_pids/);
     assert.match(pgInspectLocks.description, /one row per \(blocked_pid, blocking_pid\) pair/);
+  });
+
+  // Durations are round()ed rather than cast to numeric(10, 2): that cast
+  // raises 22003 at 10^8 seconds (3.2 years), and one long-blocked backend
+  // would cost the whole locks list (same fix as pg_health).
+  it("rounds durations instead of casting to numeric(10, 2)", async () => {
+    let seen = "";
+    stubPoolQuery(async (text) => {
+      seen = text;
+      return { rows: [] };
+    });
+    const res = (await pgInspectLocks.handler({})) as { ok: boolean };
+    assert.equal(res.ok, true);
+    assert.match(
+      seen,
+      /round\(EXTRACT\(EPOCH FROM \(now\(\) - blocked\.query_start\)\)::numeric, 2\)::float8 AS blocked_duration_seconds/,
+    );
+    assert.match(
+      seen,
+      /round\(EXTRACT\(EPOCH FROM \(now\(\) - blocking\.query_start\)\)::numeric, 2\)::float8 AS blocking_duration_seconds/,
+    );
+    assert.doesNotMatch(seen, /numeric\(10, 2\)/);
   });
 });
 

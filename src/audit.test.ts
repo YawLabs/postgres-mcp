@@ -23,12 +23,15 @@ import {
   setAuditSinkForTests,
 } from "./audit.js";
 import { wrapToolHandler } from "./mcp-wrapper.js";
+import { activityTools } from "./tools/activity.js";
 import { adminTools } from "./tools/admin.js";
 import { explainTools } from "./tools/explain.js";
 import { healthTools } from "./tools/health.js";
 import { ioTools } from "./tools/io.js";
 import { queryTools } from "./tools/query.js";
 import { schemaTools } from "./tools/schemas.js";
+import { serverStatsTools } from "./tools/server-stats.js";
+import { settingsTools } from "./tools/settings.js";
 import { statsTools } from "./tools/stats.js";
 
 const AUDIT_ENV = ["POSTGRES_AUDIT_LOG", "POSTGRES_AUDIT_LOG_FILE", "POSTGRES_AUDIT_REDACT"] as const;
@@ -1019,7 +1022,8 @@ describe("a statement that never ran still gets its audit line (#42)", () => {
 // pg_explain with a version-floored option, and the tools that probe before
 // checking out their shared connection (pg_describe_table, pg_advisor,
 // pg_table_bloat, pg_seq_scan_tables, pg_unused_indexes, pg_io_stats,
-// pg_index_advisor), run getServerVersionNum() before anything else reaches
+// pg_show_settings, pg_activity, pg_server_stats, pg_index_advisor), run
+// getServerVersionNum() before anything else reaches
 // the database, and it swallows every failure into the 0 sentinel. Unaudited,
 // a refused connection under any of them wrote no line: the fix above moved
 // the checkout into the agent statement's span, and this path never reached
@@ -1151,10 +1155,20 @@ describe("the server-version probe writes an internal line (#42)", () => {
         "pg_seq_scan_tables",
         "pg_unused_indexes",
         "pg_io_stats",
+        "pg_show_settings",
+        "pg_activity",
+        "pg_server_stats",
       ]);
-      const tools = [...schemaTools, ...healthTools, ...adminTools, ...statsTools, ...ioTools].filter((t) =>
-        shared.has(t.name),
-      );
+      const tools = [
+        ...schemaTools,
+        ...healthTools,
+        ...adminTools,
+        ...statsTools,
+        ...ioTools,
+        ...settingsTools,
+        ...activityTools,
+        ...serverStatsTools,
+      ].filter((t) => shared.has(t.name));
       assert.equal(tools.length, shared.size, "sanity: every shared-connection tool was found");
       for (const tool of tools) {
         lines.length = 0;

@@ -145,7 +145,8 @@ export const schemaTools = [
     name: "pg_describe_table",
     description:
       "Describe a relation: kind (table / view / materialized_view / partitioned_table / foreign_table), " +
-      "columns (name, type, nullable, default, `generated`, `identity`), primary key, foreign keys " +
+      "`comment` (the relation's COMMENT ON text; null when none), columns (name, type, nullable, default, " +
+      "`generated`, `identity`, column `comment`), primary key, foreign keys " +
       "(outgoing), `referenced_by` (other tables whose FKs point at this one), `constraints` " +
       "(CHECK / UNIQUE non-PK / EXCLUDE), indexes, and partition info (`partition_of` parent, " +
       "`partitions` children). Works on views and materialized views too -- PK/FK/constraint/index " +
@@ -184,6 +185,10 @@ export const schemaTools = [
           "table | partitioned_table | view | materialized_view | foreign_table, or the raw " +
             "relkind. Defaults to 'table' with a `_warnings` entry when the kind fetch failed.",
         ),
+      comment: z
+        .string()
+        .nullable()
+        .describe("The relation's COMMENT ON text (obj_description). Null when none, or when the kind fetch failed."),
       columns: z.array(
         z.object({
           name: z.string(),
@@ -209,6 +214,7 @@ export const schemaTools = [
             .nullable()
             .describe("'always' means the column is NOT writable without OVERRIDING SYSTEM VALUE."),
           ordinal_position: z.number().describe("attnum, so dropped columns leave gaps."),
+          comment: z.string().nullable().describe("The column's COMMENT ON text (col_description). Null when none."),
         }),
       ),
       primary_key: z.array(z.string()).describe("Key columns in declared order; INCLUDE columns are excluded."),
@@ -291,7 +297,8 @@ export const schemaTools = [
             WHEN 'm' THEN 'materialized_view'
             WHEN 'f' THEN 'foreign_table'
             ELSE c.relkind::text
-          END AS kind
+          END AS kind,
+          pg_catalog.obj_description(c.oid, 'pg_class') AS comment
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = $2
@@ -332,7 +339,8 @@ export const schemaTools = [
           CASE WHEN a.attgenerated <> '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END AS generation_expression,
           CASE a.attgenerated WHEN 's' THEN 'stored' WHEN 'v' THEN 'virtual' END AS generated,
           CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by_default' END AS identity,
-          a.attnum AS ordinal_position
+          a.attnum AS ordinal_position,
+          pg_catalog.col_description(a.attrelid, a.attnum) AS comment
         FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -555,7 +563,7 @@ export const schemaTools = [
       return withSharedClient(async (run) => {
         const [kindRes, cols, pk, fks, idxs, constraints, referencedBy, partitionParent, partitionChildren] =
           await Promise.all([
-            run<{ kind: string }>(kindQuery, [schema, table]),
+            run<{ kind: string; comment: string | null }>(kindQuery, [schema, table]),
             run(columnsQuery, [schema, table]),
             run<{ column_name: string }>(primaryKeyQuery, [schema, table]),
             run(foreignKeysQuery, [schema, table]),
@@ -582,6 +590,7 @@ export const schemaTools = [
           };
         }
         const kind = kindRes.ok ? (kindRes.data?.[0]?.kind ?? "table") : "table";
+        const comment = kindRes.ok ? (kindRes.data?.[0]?.comment ?? null) : null;
 
         // Surface partial failures instead of collapsing them to empty arrays --
         // an empty `foreign_keys` could mean "no FKs" or "fetch failed", and an
@@ -622,6 +631,7 @@ export const schemaTools = [
             schema,
             table,
             kind,
+            comment,
             columns: cols.data,
             primary_key: pk.ok ? (pk.data ?? []).map((r) => r.column_name) : [],
             foreign_keys: fks.ok ? fks.data : [],

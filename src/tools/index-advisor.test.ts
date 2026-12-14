@@ -1225,6 +1225,12 @@ interface StubOptions {
    * by default -- the "installed but nothing recorded" case.
    */
   topQueries?: { query: string | null; calls: string }[];
+  /**
+   * `schema` the pg_stat_statements install probe reports
+   * (`extnamespace::regnamespace::text`). Undefined models a stale stub that
+   * omits the column; the advisor then uses the bare view name.
+   */
+  statementsSchema?: string | null;
 }
 
 interface StubSession {
@@ -1280,6 +1286,7 @@ async function withStubbedServer<T>(options: StubOptions, fn: (session: StubSess
     failExplainContaining,
     failBegin = false,
     topQueries = [],
+    statementsSchema,
     failTeardownSavepoint = false,
     failInnerSavepointAt,
     failInnerReleaseAt,
@@ -1580,8 +1587,14 @@ async function withStubbedServer<T>(options: StubOptions, fn: (session: StubSess
       statements.push({ sql: text, params, inTransaction: false });
       if (text.includes("server_version_num")) return { rows: [{ v: String(versionNum) }] };
       if (text.includes("extname = 'hypopg'")) return { rows: [{ installed: hypopgInstalled }] };
-      if (text.includes("extname = 'pg_stat_statements'")) return { rows: [{ version: "1.10" }] };
-      if (text.includes("FROM pg_stat_statements") && text.includes("ORDER BY")) {
+      if (text.includes("extname = 'pg_stat_statements'")) {
+        const row: { version: string; schema?: string | null } = { version: "1.10" };
+        if (statementsSchema !== undefined) row.schema = statementsSchema;
+        return { rows: [row] };
+      }
+      // Optional schema prefix: the advisor qualifies the view with whatever
+      // the install probe reported (see statementsRelation in stats.ts).
+      if (/FROM\s+(?:"[^"]*"\.|\S+\.)?pg_stat_statements\b/.test(text) && text.includes("ORDER BY")) {
         return { rows: topQueries };
       }
       if (text.includes("pg_stat_user_tables")) {
@@ -1677,13 +1690,58 @@ describe("pg_index_advisor input guards", () => {
       async (session) => {
         const result = (await pgIndexAdvisor.handler({})) as { ok: boolean; error?: string };
         assert.equal(result.ok, true, result.error);
-        const ranking = session.texts().find((t) => t.includes("FROM pg_stat_statements") && t.includes("ORDER BY"));
+        const ranking = session
+          .texts()
+          .find((t) => /FROM\s+(?:"[^"]*"\.|\S+\.)?pg_stat_statements\b/.test(t) && t.includes("ORDER BY"));
         assert.ok(ranking, "no pg_stat_statements workload query issued");
         const where = ranking.slice(0, ranking.indexOf("ORDER BY"));
         assert.match(where, /AND query IS NOT NULL/);
         assert.match(where, /AND query <> '<insufficient privilege>'/);
       },
     );
+  });
+
+  it("schema-qualifies the workload query when the extension lives off search_path", async () => {
+    // `CREATE EXTENSION pg_stat_statements SCHEMA monitoring;` puts the view
+    // somewhere a role without that schema on its search_path cannot name
+    // bare -- the bare query is 42P01. The install probe reports the schema
+    // and the ranking query uses it, the same way pg_top_queries does.
+    const topQueries = [{ query: "SELECT * FROM users WHERE status = 'active'", calls: "1" }];
+    await withStubbedServer({ topQueries, statementsSchema: "monitoring" }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({})) as { ok: boolean; error?: string };
+      assert.equal(result.ok, true, result.error);
+      const ranking = session.texts().find((t) => /FROM\s+\S+\.pg_stat_statements\b/.test(t) && t.includes("ORDER BY"));
+      assert.ok(ranking, `no schema-qualified workload query issued: ${JSON.stringify(session.texts())}`);
+      assert.ok(
+        ranking.includes("FROM monitoring.pg_stat_statements"),
+        `workload query did not qualify the view: ${ranking}`,
+      );
+      // The bare view name must NOT survive as the FROM target.
+      assert.ok(!/FROM\s+pg_stat_statements\b/.test(ranking), `workload query still names the bare view: ${ranking}`);
+    });
+  });
+
+  it("leaves the workload query bare when the install probe reports no schema", async () => {
+    // An absent schema column (or NULL/empty) falls back to the unqualified
+    // name, so a stub or server that omits it keeps working unchanged.
+    const topQueries = [{ query: "SELECT * FROM users WHERE status = 'active'", calls: "1" }];
+    for (const statementsSchema of [undefined, null, ""] as const) {
+      await withStubbedServer({ topQueries, statementsSchema }, async (session) => {
+        const result = (await pgIndexAdvisor.handler({})) as { ok: boolean; error?: string };
+        assert.equal(result.ok, true, result.error);
+        const ranking = session.texts().find((t) => t.includes("ORDER BY") && t.includes("pg_stat_statements"));
+        assert.ok(ranking, `no workload query issued (schema=${String(statementsSchema)})`);
+        assert.ok(
+          /FROM\s+pg_stat_statements\b/.test(ranking),
+          `workload query is not bare (schema=${String(statementsSchema)}): ${ranking}`,
+        );
+        // No dot-qualified prefix may appear before the view name.
+        assert.ok(
+          !/FROM\s+\S+\.pg_stat_statements\b/.test(ranking),
+          `bare fallback unexpectedly qualified (schema=${String(statementsSchema)}): ${ranking}`,
+        );
+      });
+    }
   });
 
   it("skips a NULL query row that reaches it instead of failing the call with a TypeError", async () => {

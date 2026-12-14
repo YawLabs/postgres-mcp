@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { activityTools } from "./activity.js";
 import { adminTools } from "./admin.js";
 import { explainTools } from "./explain.js";
 import { healthTools } from "./health.js";
@@ -8,6 +9,8 @@ import { indexAdvisorTools } from "./index-advisor.js";
 import { ioTools } from "./io.js";
 import { queryTools } from "./query.js";
 import { schemaTools } from "./schemas.js";
+import { serverStatsTools } from "./server-stats.js";
+import { settingsTools } from "./settings.js";
 import { statsTools } from "./stats.js";
 
 // Mirrors `allTools` in index.ts, like tools.test.ts does and for the same
@@ -25,6 +28,9 @@ const toolModules = {
   statsTools,
   ioTools,
   adminTools,
+  settingsTools,
+  activityTools,
+  serverStatsTools,
 };
 const allTools = Object.values(toolModules).flat();
 

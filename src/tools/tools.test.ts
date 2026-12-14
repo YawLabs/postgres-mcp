@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { z } from "zod";
+import { activityTools } from "./activity.js";
 import { adminTools } from "./admin.js";
 import { explainTools } from "./explain.js";
 import { healthTools } from "./health.js";
@@ -9,6 +10,8 @@ import { indexAdvisorTools } from "./index-advisor.js";
 import { ioTools } from "./io.js";
 import { queryTools } from "./query.js";
 import { schemaTools } from "./schemas.js";
+import { serverStatsTools } from "./server-stats.js";
+import { settingsTools } from "./settings.js";
 import { statsTools } from "./stats.js";
 
 // MUST mirror the `allTools` array in index.ts. A tool module missing here is
@@ -26,6 +29,9 @@ const toolModules = {
   statsTools,
   ioTools,
   adminTools,
+  settingsTools,
+  activityTools,
+  serverStatsTools,
 };
 const allTools = Object.values(toolModules).flat();
 
