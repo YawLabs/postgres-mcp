@@ -54,6 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call; they now `round(EXTRACT(EPOCH FROM ...)::numeric, 2)::float8`, the same fix `pg_health` already had.
 
 ### Changed
+- **The oam floor moves from 0.23.1 to 0.24.0, so the `postgres-mcp` launcher no longer runs the server on an older
+  oam.** Verified on oam 0.24.0 with the local PostgreSQL 19.0: an MCP handshake (26 tools) and a `pg_readonly` query
+  answered identically in four modes -- `node dist/index.js`, `POSTGRES_MCP_RUNTIME=oam` through the launcher,
+  `POSTGRES_MCP_SANDBOX=1` through the launcher, and the launcher hosted by `oam run` -- and the real-oam sandbox
+  integration lane passes (handshake + `select 1` under `--permission`, the pinned port admitted, the adjacent port
+  refused with `ERR_ACCESS_DENIED`). An `OAM_BIN` on 0.23.1 is named and passed over for the installed 0.24.0, and
+  refused (`RUNTIME=oam`, nothing else available) with the `oam self-update` remedy. The `NODE_OPTIONS`
+  permission-flag, DNS, IPv6 grant and `--allow-env` measurements behind the launcher were re-run on 0.24.0 and still
+  hold. oam 0.24.0's package-manager commands (`oam add`/`remove`/`update`/`install`) and its 8 GiB default heap cap
+  do not touch the launcher's `oam run` / `--permission` path.
 - **`release.sh` lets only a classic PAT (`ghp_`) through the MCP Registry pre-flight**, as every YawLabs release script
   now does: a fine-grained `github_pat_` logs in but cannot be relied on to read the org roles the
   `io.github.YawLabs/*` grant needs. A classic `ghp_` with `read:org` published 0.15.1.
