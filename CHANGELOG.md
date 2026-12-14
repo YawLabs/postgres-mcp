@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-14
+
 ### Added
 - **`pg_activity`** -- live progress of maintenance operations in flight, from every `pg_stat_progress_*` view
   (vacuum, analyze, create_index, cluster, copy, base_backup; `repack` on PostgreSQL 19+ only), with the
