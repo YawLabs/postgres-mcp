@@ -664,8 +664,13 @@ describe("stats tools (stubbed connect, no live DB)", () => {
     }
     assert.match(
       pgUnusedIndexes.description,
-      /PRIMARY KEY, UNIQUE and EXCLUDE-constraint indexes are already excluded/,
+      /PRIMARY KEY, EXCLUDE-constraint and ALL UNIQUE indexes are already excluded/,
     );
+    // The query excludes EVERY unique index (NOT i.indisunique), not only a
+    // UNIQUE constraint's index -- a standalone CREATE UNIQUE INDEX is excluded
+    // too, so the description must say so or a caller reads its absence as a
+    // bug.
+    assert.match(pgUnusedIndexes.description, /standalone `CREATE UNIQUE INDEX`/);
   });
 
   it("pg_seq_scan_tables: a failed reset probe warns and keeps the rows", async () => {

@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`POSTGRES_LOCK_TIMEOUT_MS` and `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`** -- optional startup GUCs
+  (`lock_timeout`, `idle_in_transaction_session_timeout`), an integer from 0 (disabled) to 2147483647. Unset leaves
+  the server default; a set-but-unusable value warns on stderr and also leaves the server default. Passed to pg as
+  strings so `=0` is actually sent (pg treats a numeric 0 as falsy and would drop the GUC). Both are passed through
+  the sandbox's `--allow-env` allowlist.
+- **Request cancellation**: when an MCP client cancels a `tools/call`, the server cancels the running backend
+  (`pg_cancel_backend`) instead of letting the statement hold its pooled connection until `statement_timeout`. A
+  request already cancelled before anything was sent is refused without checking out a connection.
+- **The read-only statement guard refuses a session whose `standard_conforming_strings` is not `on` on every
+  user-SQL path that trusts its scan** -- not just `pg_readonly`/`pg_query` read-only, also `pg_explain` with
+  `analyze: true` + `ALLOW_WRITES=1` and `pg_index_advisor` -- since with it off a backslash in a string literal
+  parses differently on the server than in the scanner.
+- **Audit trail for refused calls**: `pg_explain` refusals after the version probe or HypoPG check, and
+  `pg_index_advisor`'s refused statements, now leave one `user` `ok: false` audit line (the version-probe failure
+  still writes only the probe's own `internal` line, not two).
+
+### Changed
+- **`POSTGRES_STATEMENT_TIMEOUT_MS` now accepts only an integer from 1 to 2147483647.** A fractional value (pg's
+  `parseInt` read `0.5` as 0: no timeout at all) or one above 2147483647 (which makes every connect fail) now warns
+  and falls back to the default instead of being accepted.
+- **`POSTGRES_SSL_REJECT_UNAUTHORIZED` overrides every SSL query parameter in `DATABASE_URL`**, not just
+  `sslmode`/`ssl`: `sslrootcert`, `sslcert`, `sslkey`, `sslnegotiation` and `uselibpqcompat` are stripped too, and the
+  warning names them. Before, a DSN carrying `sslrootcert` re-overlaid `ssl` and silently undid the env setting.
+- **`formatPgError` drops a Postgres `detail` that quotes row values by SQLSTATE as well as by text**, so a
+  constraint-failure detail is suppressed under any `lc_messages`, not only when it starts with `Key (` or
+  `Failing row contains`.
+- **The oam floor moves from 0.24.0 to 0.25.0, so the `postgres-mcp` launcher no longer runs the server on an older
+  oam.** Verified on oam 0.25.0 with the local PostgreSQL 19.0: an MCP handshake (26 tools) and a `pg_readonly` query
+  answered identically in four modes -- `node dist/index.js`, `POSTGRES_MCP_RUNTIME=oam` through the launcher,
+  `POSTGRES_MCP_SANDBOX=1` through the launcher, and the launcher hosted by `oam run` -- and the real-oam sandbox
+  integration lane passes (handshake + `select 1` under `--permission`, the pinned port admitted, the adjacent port
+  refused with `ERR_ACCESS_DENIED`). The `NODE_OPTIONS` permission-flag, DNS, IPv6 grant and `--allow-env` measurements
+  behind the launcher were re-run on 0.25.0 and still hold. oam 0.25.0 is a package-manager release (`oam add` /
+  `install` / `update` / `remove`, `.npmrc` handling, the registry client) and touches nothing on the launcher's
+  `oam run` / `--permission` path.
+- **The Yaw MCP floor moves from 1.1.18 to 1.2.10.** Re-tested with `@yawlabs/mcp-compliance` 0.21.5 -- the grader
+  `@yawlabs/mcp@1.2.10` pins exactly (it pinned `^0.20.4` at 1.1.18) -- against this tree over stdio: grade **A**
+  (score 99), 59/60 with all 21 required tests passing, spec 2026-07-28; the one failure is still the optional
+  `security-tool-cross-reference`. `scripts/check-yaw-mcp-floor.mjs` records the grader pin as `0.21.5`. Nothing in
+  Yaw MCP 1.2.0-1.2.10 required a code change here: every tool already carries `readOnlyHint` and `destructiveHint`
+  (the Yaw MCP 1.2.8 `readOnly` / `confirmDestructive` tool-policy tiers read them), invalid tool arguments already
+  come back as an `isError: true` tool result rather than -32602 (measured over stdio), and no input schema uses
+  composition keywords whose branch constraints the refreshed 2026-07-28 schema warns about.
+
 ## [0.16.0] - 2026-12-14
 
 ### Added

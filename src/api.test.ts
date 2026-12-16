@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import pg from "pg";
 import {
+  connectionConfig,
   errorMessage,
   formatPgError,
   getApplicationName,
   getConnectionTimeoutMs,
+  getIdleInTransactionTimeoutMs,
+  getLockTimeoutMs,
   getMaxRows,
   getPool,
   getPoolMax,
@@ -16,9 +19,12 @@ import {
   isWritesAllowed,
   runReadOnly,
   runReadWrite,
+  runReadWriteRollback,
+  runWithRequestSignal,
   safeResolveTypeNames,
   shareShutdown,
   shutdown,
+  stripSslDsnParams,
   toQueryResult,
 } from "./api.js";
 
@@ -316,14 +322,19 @@ describe("getStatementTimeoutMs", () => {
     assert.equal(getStatementTimeoutMs(), 30_000);
   });
 
-  it("accepts positive numbers", () => {
+  it("accepts positive integers in range", () => {
     process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "5000";
     assert.equal(getStatementTimeoutMs(), 5000);
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "2147483647";
+    assert.equal(getStatementTimeoutMs(), 2_147_483_647);
   });
 
   it("falls back to 30000 for invalid values, warning once per value", () => {
+    // statement_timeout is a startup GUC: a fraction is rejected (pg's parseInt
+    // read 0.5 as 0, i.e. no timeout at all) and a value past 2^31-1 makes
+    // every connect fail, so both keep the default rather than being floored.
     const warnings = captureWarnings(() => {
-      for (const v of ["abc", "-5", "0", "", "30s", "10k", "Infinity"]) {
+      for (const v of ["abc", "-5", "0", "", "30s", "10k", "Infinity", "2.5", "9999999999"]) {
         process.env.POSTGRES_STATEMENT_TIMEOUT_MS = v;
         assert.equal(
           getStatementTimeoutMs(),
@@ -335,9 +346,9 @@ describe("getStatementTimeoutMs", () => {
     });
     assert.deepEqual(
       warnings,
-      ["abc", "-5", "0", "", "30s", "10k", "Infinity"].map(
+      ["abc", "-5", "0", "", "30s", "10k", "Infinity", "2.5", "9999999999"].map(
         (v) =>
-          `[postgres-mcp] POSTGRES_STATEMENT_TIMEOUT_MS=${JSON.stringify(v)} is not a positive number; using the default of 30000.`,
+          `[postgres-mcp] POSTGRES_STATEMENT_TIMEOUT_MS=${JSON.stringify(v)} is not an integer from 1 to 2147483647; using the default of 30000.`,
       ),
     );
   });
@@ -346,16 +357,17 @@ describe("getStatementTimeoutMs", () => {
     const warnings = captureWarnings(() => {
       delete process.env.POSTGRES_STATEMENT_TIMEOUT_MS;
       getStatementTimeoutMs();
-      process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "2.5";
+      process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "2";
       getStatementTimeoutMs();
     });
     assert.deepEqual(warnings, []);
   });
 });
 
-// The deadline's default is derived from the statement timeout, which has no
-// upper bound of its own. Past 2^31-1 setTimeout does not wait longer: it warns
-// and fires after 1 ms, so every user statement was killed at once.
+// The deadline's default is derived from the statement timeout. The timeout
+// parser now caps that at 2^31-1 (intInRangeEnv), and the deadline itself is
+// still clamped so a POSTGRES_QUERY_DEADLINE_MS cannot put it past what
+// setTimeout can wait for.
 describe("getQueryDeadlineMs default", () => {
   const originalTimeout = process.env.POSTGRES_STATEMENT_TIMEOUT_MS;
   const originalDeadline = process.env.POSTGRES_QUERY_DEADLINE_MS;
@@ -374,10 +386,17 @@ describe("getQueryDeadlineMs default", () => {
 
   it("never exceeds what setTimeout can wait for, even at PostgreSQL's maximum statement timeout", () => {
     delete process.env.POSTGRES_QUERY_DEADLINE_MS;
-    for (const timeout of ["2147483647", "2147478648", "9999999999"]) {
-      process.env.POSTGRES_STATEMENT_TIMEOUT_MS = timeout;
-      assert.equal(getQueryDeadlineMs(), 2_147_483_647, `POSTGRES_STATEMENT_TIMEOUT_MS=${timeout}`);
-    }
+    // 2147483647 is the largest statement timeout the parser accepts (and the
+    // deadline's +5 s over it clamps). 9999999999 is rejected outright and
+    // falls back to the 30000 default, i.e. a 35000 deadline.
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "2147483647";
+    assert.equal(getQueryDeadlineMs(), 2_147_483_647);
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "9999999999";
+    assert.equal(getQueryDeadlineMs(), 35_000, "out-of-range statement timeout falls back to 30000");
+    // A fractional statement timeout is rejected as invalid (pg's parseInt would
+    // read 0.5 as 0, no timeout at all), so the default 30000 + 5 s applies.
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "0.5";
+    assert.equal(getQueryDeadlineMs(), 35_000, "fractional statement timeout falls back to 30000");
     // The last value that needs no clamp.
     process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "2147478647";
     assert.equal(getQueryDeadlineMs(), 2_147_483_647);
@@ -1426,5 +1445,523 @@ describe("shareShutdown", () => {
     });
     await cleanup();
     await cleanup();
+  });
+});
+
+// `POSTGRES_LOCK_TIMEOUT_MS` / `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`:
+// optional startup GUCs, an integer from 0 (disabled) to 2^31-1.
+describe("optional startup GUC timeouts (lock_timeout, idle_in_transaction_session_timeout)", () => {
+  const KEYS = ["POSTGRES_LOCK_TIMEOUT_MS", "POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS"] as const;
+  const saved = new Map<string, string | undefined>();
+  beforeEach(() => {
+    for (const k of KEYS) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+  });
+  afterEach(() => {
+    for (const k of KEYS) {
+      const v = saved.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it("is undefined when unset, so the server default stands", () => {
+    assert.equal(getLockTimeoutMs(), undefined);
+    assert.equal(getIdleInTransactionTimeoutMs(), undefined);
+  });
+
+  it("accepts 0 (disabled) and the 2^31-1 ceiling", () => {
+    process.env.POSTGRES_LOCK_TIMEOUT_MS = "0";
+    assert.equal(getLockTimeoutMs(), 0);
+    process.env.POSTGRES_LOCK_TIMEOUT_MS = "5000";
+    assert.equal(getLockTimeoutMs(), 5000);
+    process.env.POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS = "2147483647";
+    assert.equal(getIdleInTransactionTimeoutMs(), 2_147_483_647);
+  });
+
+  it("rejects a fraction, a negative, and an out-of-range value with one warning each", () => {
+    const warnings = captureWarnings(() => {
+      for (const v of ["-1", "2.5", "abc", "", "9999999999"]) {
+        process.env.POSTGRES_LOCK_TIMEOUT_MS = v;
+        assert.equal(getLockTimeoutMs(), undefined, JSON.stringify(v));
+        getLockTimeoutMs();
+      }
+    });
+    assert.equal(warnings.length, 5, JSON.stringify(warnings));
+    for (const w of warnings) assert.match(w, /POSTGRES_LOCK_TIMEOUT_MS=.* is not an integer from 0 to 2147483647/);
+  });
+
+  it("is passed to pg as a STRING so 0 is actually sent (numeric 0 is falsy to pg)", () => {
+    process.env.DATABASE_URL = "postgres://u@localhost/db";
+    try {
+      process.env.POSTGRES_LOCK_TIMEOUT_MS = "0";
+      process.env.POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS = "0";
+      const cfg = connectionConfig() as Record<string, unknown>;
+      assert.equal(cfg.lock_timeout, "0");
+      assert.equal(cfg.idle_in_transaction_session_timeout, "0");
+    } finally {
+      delete process.env.DATABASE_URL;
+    }
+  });
+
+  it("is omitted when unset", () => {
+    process.env.DATABASE_URL = "postgres://u@localhost/db";
+    try {
+      const cfg = connectionConfig() as Record<string, unknown>;
+      assert.equal("lock_timeout" in cfg, false);
+      assert.equal("idle_in_transaction_session_timeout" in cfg, false);
+    } finally {
+      delete process.env.DATABASE_URL;
+    }
+  });
+});
+
+describe("connectionConfig: POSTGRES_SSL_REJECT_UNAUTHORIZED overrides DSN ssl params", () => {
+  const saved = new Map<string, string | undefined>();
+  const KEYS = ["DATABASE_URL", "POSTGRES_SSL_REJECT_UNAUTHORIZED"] as const;
+  beforeEach(() => {
+    for (const k of KEYS) {
+      saved.set(k, process.env[k]);
+      delete process.env[k];
+    }
+  });
+  afterEach(() => {
+    for (const k of KEYS) {
+      const v = saved.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it("strips sslmode/sslrootcert from the DSN, attaches the env ssl object, and warns once", () => {
+    process.env.DATABASE_URL = "postgres://u@h/db?sslmode=no-verify&sslrootcert=/ca.pem&application_name=keep";
+    process.env.POSTGRES_SSL_REJECT_UNAUTHORIZED = "true";
+    const warnings = captureWarnings(() => {
+      // Repeated calls: the override is announced once per process, not once
+      // per connection config build.
+      for (let i = 0; i < 3; i++) {
+        const cfg = connectionConfig() as { connectionString?: string; ssl?: { rejectUnauthorized?: boolean } };
+        assert.equal(cfg.connectionString!.includes("sslmode="), false);
+        assert.equal(cfg.connectionString!.includes("sslrootcert="), false);
+        assert.match(cfg.connectionString!, /application_name=keep/);
+        assert.deepEqual(cfg.ssl, { rejectUnauthorized: true });
+      }
+    });
+    assert.equal(warnings.length, 1, JSON.stringify(warnings));
+    assert.match(warnings[0]!, /overrides the ssl parameters in DATABASE_URL/);
+  });
+
+  it("leaves the DSN untouched when the env var is unset", () => {
+    const dsn = "postgres://u@h/db?sslmode=require";
+    process.env.DATABASE_URL = dsn;
+    delete process.env.POSTGRES_SSL_REJECT_UNAUTHORIZED;
+    const cfg = connectionConfig() as { connectionString?: string };
+    assert.equal(cfg.connectionString, dsn);
+  });
+});
+
+describe("stripSslDsnParams", () => {
+  it("removes every SSL query parameter that would override the env ssl object", () => {
+    for (const name of ["sslmode", "ssl", "sslrootcert", "sslcert", "sslkey", "sslnegotiation", "uselibpqcompat"]) {
+      const { connectionString, removed } = stripSslDsnParams(`postgres://u@h/db?keep=1&${name}=x&also=2`);
+      assert.deepEqual(removed, [name], name);
+      assert.match(connectionString, /keep=1/);
+      assert.match(connectionString, /also=2/);
+      assert.equal(connectionString.includes(`${name}=`), false, name);
+    }
+  });
+
+  it("leaves a DSN without SSL params untouched", () => {
+    const dsn = "postgres://u@h/db?application_name=x";
+    const r = stripSslDsnParams(dsn);
+    assert.equal(r.connectionString, dsn);
+    assert.deepEqual(r.removed, []);
+  });
+
+  it("still strips a hostless DSN that new URL() rejects, without leaking the placeholder host", () => {
+    const { connectionString, removed } = stripSslDsnParams("postgres://u@/db?sslmode=require");
+    assert.deepEqual(removed, ["sslmode"]);
+    assert.equal(connectionString.includes("sslmode"), false);
+    // The parser's dummy host must be undone: left in, pg would dial
+    // ___DUMMY___ instead of the default host.
+    assert.equal(connectionString.includes("___DUMMY___"), false, connectionString);
+    assert.equal(connectionString, "postgres://u@/db");
+  });
+
+  it("returns a string it cannot parse unchanged", () => {
+    const r = stripSslDsnParams("not a url at all::");
+    assert.equal(r.connectionString, "not a url at all::");
+    assert.deepEqual(r.removed, []);
+  });
+});
+
+describe("formatPgError drops a row-value detail by SQLSTATE, whatever the locale", () => {
+  it("suppresses detail on constraint-failure SQLSTATEs even without the English prefix", () => {
+    for (const code of ["23505", "23514", "23502", "23503", "23P01"]) {
+      const err = Object.assign(new Error("constraint failed"), {
+        code,
+        detail: "Schlüssel (email)=(a@b.com) existiert bereits.",
+      });
+      const text = formatPgError(err);
+      assert.equal(text.includes("a@b.com"), false, code);
+    }
+  });
+
+  it("still suppresses the English row-value prefixes when no SQLSTATE is present", () => {
+    for (const detail of ["Key (email)=(a@b.com) already exists.", 'Failing row contains (1, "secret", true).']) {
+      const err = Object.assign(new Error("constraint failed"), { detail });
+      const text = formatPgError(err);
+      assert.equal(text.includes("a@b.com"), false, detail);
+      assert.equal(text.includes("secret"), false, detail);
+    }
+  });
+
+  it("keeps a detail that quotes no row values and carries another SQLSTATE", () => {
+    const err = Object.assign(new Error("syntax error"), { code: "42601", detail: 'at or near "1"' });
+    assert.match(formatPgError(err), /detail: at or near/);
+  });
+});
+
+describe("standard_conforming_strings refusal", () => {
+  const originalConnect = pg.Pool.prototype.connect;
+  const originalError = console.error;
+  beforeEach(async () => {
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+    console.error = () => {};
+    await shutdown();
+  });
+  afterEach(async () => {
+    pg.Pool.prototype.connect = originalConnect;
+    console.error = originalError;
+    await shutdown();
+    delete process.env.DATABASE_URL;
+  });
+
+  function useClient(scs: string) {
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.includes("pg_backend_pid")) {
+          return {
+            rows: [{ pid: 4242, standard_conforming_strings: scs }],
+            fields: [],
+            rowCount: 1,
+          };
+        }
+        if (sql.startsWith("FETCH")) return { rows: [], fields: [], command: "FETCH", rowCount: 0 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+  }
+
+  it("refuses a backslash statement on a session with standard_conforming_strings=off", async () => {
+    useClient("off");
+    const res = await runReadOnly("SELECT 'a\\'b'");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /standard_conforming_strings="off"/);
+  });
+
+  it("does not check the setting for a statement with no backslash", async () => {
+    useClient("off");
+    const res = await runReadOnly("SELECT 1");
+    assert.equal(res.ok, true, res.error);
+  });
+
+  it("a backslash statement on a session with standard_conforming_strings=on succeeds", async () => {
+    useClient("on");
+    const res = await runReadOnly("SELECT 'a\\'b'");
+    assert.equal(res.ok, true, res.error);
+  });
+
+  it("treats a session answer without the standard_conforming_strings column as on", async () => {
+    // Only the pid arrives (an older/partial stub, or a pooler that refused the
+    // setting read): must not refuse a statement it can otherwise judge.
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.includes("pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        if (sql.startsWith("FETCH")) return { rows: [], fields: [], command: "FETCH", rowCount: 0 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    const res = await runReadOnly("SELECT 'a\\'b'");
+    assert.equal(res.ok, true, res.error);
+  });
+
+  it("writes one user audit line with PGMCP_BLOCKED for the scc refusal", async () => {
+    const { initAudit, resetAuditForTests, setAuditSinkForTests } = await import("./audit.js");
+    resetAuditForTests();
+    process.env.POSTGRES_AUDIT_LOG = "1";
+    initAudit();
+    const lines: string[] = [];
+    setAuditSinkForTests((line) => lines.push(line));
+    try {
+      useClient("off");
+      const sql = "SELECT 'a\\'b'";
+      const res = await runReadOnly(sql);
+      assert.equal(res.ok, false);
+      const entries = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(entries.length, 1, JSON.stringify(lines));
+      assert.equal(entries[0]!.sql, sql);
+      assert.equal(entries[0]!.ok, false);
+      assert.equal(entries[0]!.sqlstate, "PGMCP_BLOCKED");
+    } finally {
+      resetAuditForTests();
+      delete process.env.POSTGRES_AUDIT_LOG;
+    }
+  });
+
+  it("also applies on the rollback path (pg_explain analyze + ALLOW_WRITES)", async () => {
+    useClient("off");
+    const originalWrites = process.env.ALLOW_WRITES;
+    process.env.ALLOW_WRITES = "1";
+    try {
+      const res = await runReadWriteRollback("SELECT 'a\\'b'");
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /standard_conforming_strings="off"/);
+    } finally {
+      if (originalWrites === undefined) delete process.env.ALLOW_WRITES;
+      else process.env.ALLOW_WRITES = originalWrites;
+    }
+  });
+});
+
+describe("request cancellation", () => {
+  const originalConnect = pg.Pool.prototype.connect;
+  const originalClient = {
+    connect: pg.Client.prototype.connect,
+    query: pg.Client.prototype.query,
+    end: pg.Client.prototype.end,
+  };
+  const originalError = console.error;
+  beforeEach(async () => {
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+    delete process.env.ALLOW_WRITES;
+    delete process.env.POSTGRES_QUERY_DEADLINE_MS;
+    console.error = () => {};
+    await shutdown();
+  });
+  afterEach(async () => {
+    pg.Pool.prototype.connect = originalConnect;
+    Object.assign(pg.Client.prototype, originalClient);
+    console.error = originalError;
+    await shutdown();
+    delete process.env.DATABASE_URL;
+  });
+
+  it("cancels the backend and fails the call when the request signal aborts mid-statement", async () => {
+    const controller = new AbortController();
+    const cancelCalls: { sql: string; params: unknown[] }[] = [];
+    let queryStarted = false;
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.startsWith("DECLARE")) {
+          queryStarted = true;
+          controller.abort();
+          return new Promise(() => {});
+        }
+        if (sql.includes("pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    pg.Client.prototype.connect = (() => Promise.resolve()) as unknown as typeof pg.Client.prototype.connect;
+    pg.Client.prototype.query = ((sql: string, params: unknown[]) => {
+      cancelCalls.push({ sql, params });
+      return Promise.resolve({ rows: [{ cancelled: true }], rowCount: 1 });
+    }) as unknown as typeof pg.Client.prototype.query;
+    pg.Client.prototype.end = (() => Promise.resolve()) as typeof pg.Client.prototype.end;
+    const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT stuck()"));
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /cancelled/i);
+    assert.ok(queryStarted, "the statement was actually in flight");
+    assert.deepEqual(cancelCalls, [{ sql: "SELECT pg_cancel_backend($1) AS cancelled", params: [4242] }]);
+  });
+
+  it("runReadWrite refuses a pre-aborted request without taking a connection, and its write path is untouched", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let connects = 0;
+    pg.Pool.prototype.connect = (() => {
+      connects++;
+      return Promise.reject(new Error("should not be called"));
+    }) as unknown as typeof pg.Pool.prototype.connect;
+    const res = await runWithRequestSignal(controller.signal, () => {
+      process.env.ALLOW_WRITES = "1";
+      return runReadWrite("UPDATE t SET a = 1").finally(() => {
+        delete process.env.ALLOW_WRITES;
+      });
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /cancelled by the client before the statement was sent/);
+    assert.equal(connects, 0, "no connection should have been checked out");
+  });
+
+  it("a late abort after the call completed does not cancel a backend", async () => {
+    const controller = new AbortController();
+    const cancelCalls: unknown[] = [];
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.includes("pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        if (sql.startsWith("FETCH")) return { rows: [], fields: [], command: "FETCH", rowCount: 0 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    pg.Client.prototype.query = ((sql: string) => {
+      cancelCalls.push(sql);
+      return Promise.resolve({ rows: [{ cancelled: true }], rowCount: 1 });
+    }) as unknown as typeof pg.Client.prototype.query;
+    const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT 1"));
+    assert.equal(res.ok, true, res.error);
+    // The request completed; a cancel signal arriving now must not reach any backend.
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(cancelCalls, []);
+  });
+
+  it("removes the abort listener once the statement finishes", async () => {
+    const controller = new AbortController();
+    const added: { type: string; fn: () => void }[] = [];
+    const removed: { type: string; fn: () => void }[] = [];
+    const realAdd = controller.signal.addEventListener.bind(controller.signal);
+    const realRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((type: string, fn: () => void, opts?: unknown) => {
+      added.push({ type, fn });
+      return realAdd(type, fn, opts as never);
+    }) as typeof controller.signal.addEventListener;
+    controller.signal.removeEventListener = ((type: string, fn: () => void) => {
+      removed.push({ type, fn });
+      return realRemove(type, fn);
+    }) as typeof controller.signal.removeEventListener;
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.includes("pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        if (sql.startsWith("FETCH")) return { rows: [], fields: [], command: "FETCH", rowCount: 0 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT 1"));
+    assert.equal(res.ok, true, res.error);
+    assert.equal(added.length, 1, "the guard must register exactly one abort listener");
+    assert.equal(removed.length, 1, "the guard must remove it on stop()");
+    assert.equal(removed[0]!.fn, added[0]!.fn);
+  });
+
+  it("a cancel before the poll is refused when runReadWrite reaches the guard, and the checkout is not discarded", async () => {
+    // The pre-acquire check catches the common case; this is the window where
+    // the abort lands after checkout but before runGuarded registers:
+    // runGuarded's own signal.aborted check throws preSendCancelError and the
+    // finally block must release the healthy checkout WITHOUT a discard reason.
+    const controller = new AbortController();
+    let connects = 0;
+    const releases: unknown[] = [];
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query() {
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release(err?: unknown) {
+        releases.push(err);
+      },
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => {
+      connects++;
+      // Abort lands during the checkout await, i.e. after the pre-acquire
+      // check passed but before runGuarded's check.
+      controller.abort();
+      return Promise.resolve(client);
+    }) as unknown as typeof pg.Pool.prototype.connect;
+    const res = await runWithRequestSignal(controller.signal, () => {
+      process.env.ALLOW_WRITES = "1";
+      return runReadWrite("UPDATE t SET a = 1").finally(() => {
+        delete process.env.ALLOW_WRITES;
+      });
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /cancelled by the client before the statement was sent/);
+    assert.equal(connects, 1);
+    assert.equal(releases.length, 1);
+    assert.equal(releases[0], undefined, "a never-sent checkout goes back to the pool without a discard reason");
+  });
+
+  it("refuses a request that is already cancelled before taking a connection, and releases the checkout cleanly", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let connects = 0;
+    const releases: unknown[] = [];
+    pg.Pool.prototype.connect = (() => {
+      connects++;
+      return Promise.resolve({
+        query: async () => ({ rows: [{ pid: 4242 }], fields: [], rowCount: 1 }),
+        release(err?: unknown) {
+          releases.push(err);
+        },
+        on() {
+          return this;
+        },
+        removeListener() {
+          return this;
+        },
+      });
+    }) as unknown as typeof pg.Pool.prototype.connect;
+    const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT 1"));
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /cancelled by the client before the statement was sent/);
+    assert.equal(connects, 0, "no connection should have been checked out");
   });
 });

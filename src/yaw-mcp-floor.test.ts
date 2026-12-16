@@ -26,7 +26,9 @@ before(async () => {
   FLOOR = mod.YAW_MCP_MIN;
   RANGE = mod.YAW_MCP_COMPLIANCE_RANGE;
   assert.match(FLOOR, /^\d+\.\d+\.\d+$/);
-  assert.match(RANGE, /^\^\d+\.\d+\.\d+$/);
+  // Yaw MCP 1.2.10 pins the grader exactly ("0.21.5"); earlier floors pinned a
+  // caret range ("^0.20.4"). Accept either spelling, compare it verbatim.
+  assert.match(RANGE, /^\^?\d+\.\d+\.\d+$/);
 });
 
 const dirs: string[] = [];

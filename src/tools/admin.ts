@@ -408,7 +408,8 @@ export const adminTools = [
       "List database roles (users and groups) with their login/superuser/createdb/createrole " +
       "attributes and DIRECT role memberships (`member_of`: the roles granted straight to it, " +
       "not memberships reached through those roles). Use this to answer 'who has access to " +
-      "this database?' without needing to read `pg_authid` directly.",
+      "this database?' without needing to read `pg_authid` directly. " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by role name.",
     annotations: {
       title: "List roles",
       readOnlyHint: true,
@@ -421,6 +422,7 @@ export const adminTools = [
         .boolean()
         .default(false)
         .describe("If true, include built-in `pg_*` roles (pg_read_all_data, pg_monitor, etc.)."),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max roles to return (default 200, max 1000)."),
     }),
     outputSchema: rowsOutput(
       z.object({
@@ -436,8 +438,8 @@ export const adminTools = [
       }),
     ),
     handler: async (input: unknown) => {
-      // Zod default re-applied for direct callers -- see pg_inspect_locks above.
-      const { includeSystem = false } = input as { includeSystem?: boolean };
+      // Zod defaults re-applied for direct callers -- see pg_inspect_locks above.
+      const { includeSystem = false, limit = 200 } = input as { includeSystem?: boolean; limit?: number };
       // `starts_with` (pg 11+) is cleaner than LIKE for a literal-underscore
       // prefix match - LIKE requires escaping _ and the escape clause itself
       // needs careful backslash handling through JS -> SQL.
@@ -477,7 +479,9 @@ export const adminTools = [
            ) AS member_of
          FROM pg_catalog.pg_roles r
          ${filter}
-         ORDER BY r.rolname`,
+         ORDER BY r.rolname
+         LIMIT $1`,
+        [limit],
       );
     },
   },
@@ -492,7 +496,9 @@ export const adminTools = [
       "Visibility caveat: backed by `information_schema.table_privileges`, which postgres filters " +
       "by what the calling role can see. A least-privileged role may not see grants involving " +
       "unrelated third-party roles. For a complete picture, run as a superuser -- membership of " +
-      "`pg_read_all_data` does NOT widen this view.",
+      "`pg_read_all_data` does NOT widen this view. " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by table, grantee, then " +
+      "privilege.",
     annotations: {
       title: "Show table privileges",
       readOnlyHint: true,
@@ -503,6 +509,13 @@ export const adminTools = [
     inputSchema: z.object({
       schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
       table: identSchema.optional().describe("Table name. Omit to list privileges for all tables in the schema."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(1000)
+        .default(200)
+        .describe("Max privilege rows to return (default 200, max 1000)."),
     }),
     outputSchema: rowsOutput(
       z.object({
@@ -513,11 +526,16 @@ export const adminTools = [
       }),
     ),
     handler: async (input: unknown) => {
-      // Zod default re-applied for direct callers -- see pg_inspect_locks above.
-      const { schema = "public", table } = input as { schema?: string; table?: string };
+      // Zod defaults re-applied for direct callers -- see pg_inspect_locks above.
+      const { schema = "public", table, limit = 200 } = input as { schema?: string; table?: string; limit?: number };
       const tableFilter = table ? "AND table_name = $2" : "";
+      // `limit` binds after the optional `table` placeholder: $2 when `table`
+      // is omitted, $3 when it is supplied. Built from the params length so the
+      // numbering always matches what is actually pushed below.
       const params: unknown[] = [schema];
       if (table) params.push(table);
+      params.push(limit);
+      const limitPlaceholder = `$${params.length}`;
       return runInternal<{
         table: string;
         grantee: string;
@@ -532,7 +550,8 @@ export const adminTools = [
          FROM information_schema.table_privileges
          WHERE table_schema = $1
            ${tableFilter}
-         ORDER BY table_name, grantee, privilege_type`,
+         ORDER BY table_name, grantee, privilege_type
+         LIMIT ${limitPlaceholder}`,
         params,
       );
     },
@@ -697,7 +716,8 @@ export const adminTools = [
       "last LSN the upstream reported, and how long since its last message). Returns empty arrays " +
       "and `wal_receiver: null` on a standalone (non-replicated) database rather than erroring. " +
       "`wal_receiver` is also null on a replica whose receiver is not running (e.g. one restoring " +
-      "from a WAL archive only, or between reconnect attempts).",
+      "from a WAL archive only, or between reconnect attempts). " +
+      "The `slots` and `replicas` lists are each capped at `limit` (default 200, max 1000).",
     annotations: {
       title: "Replication status",
       readOnlyHint: true,
@@ -705,7 +725,15 @@ export const adminTools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    inputSchema: z.object({}),
+    inputSchema: z.object({
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(1000)
+        .default(200)
+        .describe("Max rows in each of the `slots` and `replicas` lists (default 200, max 1000)."),
+    }),
     // `slots` and `replicas` stay non-nullable arrays because a failed
     // sub-query degrades to [] plus a `_warnings` entry, but `is_replica` goes
     // NULL rather than false when its probe fails -- `false` would claim "this
@@ -791,7 +819,11 @@ export const adminTools = [
         ),
       _warnings: warningsField,
     }),
-    handler: async () => {
+    handler: async (input?: unknown) => {
+      // Zod default re-applied for direct callers -- see pg_inspect_locks above.
+      // `input` is optional and `?? {}` because this handler used to take no
+      // arguments and existing callers still invoke it bare.
+      const { limit = 200 } = (input ?? {}) as { limit?: number };
       // 4-way fanout sharing one connection -- see api.ts:withSharedClient.
       return withSharedClient(async (run) => {
         const [slotsRes, replicasRes, walRes, receiverRes] = await Promise.all([
@@ -811,7 +843,9 @@ export const adminTools = [
                confirmed_flush_lsn::text AS confirmed_flush_lsn,
                wal_status, database, plugin
              FROM pg_catalog.pg_replication_slots
-             ORDER BY slot_name`,
+             ORDER BY slot_name
+             LIMIT $1`,
+            [limit],
           ),
           run<{
             application_name: string;
@@ -834,7 +868,9 @@ export const adminTools = [
                round(EXTRACT(EPOCH FROM flush_lag)::numeric, 2)::float8 AS flush_lag_seconds,
                round(EXTRACT(EPOCH FROM replay_lag)::numeric, 2)::float8 AS replay_lag_seconds
              FROM pg_catalog.pg_stat_replication
-             ORDER BY application_name`,
+             ORDER BY application_name
+             LIMIT $1`,
+            [limit],
           ),
           run<{ is_in_recovery: boolean; wal_position: string | null }>(
             `SELECT
@@ -1488,10 +1524,11 @@ export const adminTools = [
   {
     name: "pg_table_bloat",
     description:
-      "Estimate table bloat (dead tuples + free space) for tables in a schema. Returns live " +
-      "tuples, dead tuples, dead-tuple ratio, last_vacuum / last_autovacuum timestamps, and " +
-      "total relation size. A high dead_ratio with a stale last_autovacuum is a sign a table " +
-      "needs VACUUM.\n" +
+      "Estimate table bloat from dead tuples for tables in a schema. Returns live tuples, dead " +
+      "tuples, dead-tuple ratio, last_vacuum / last_autovacuum timestamps, and total relation " +
+      "size (pg_total_relation_size). Free space inside a relation is NOT reported -- the " +
+      "estimate and pgstattuple branches both measure dead tuples and relation size only. A high " +
+      "dead_ratio with a stale last_autovacuum is a sign a table needs VACUUM.\n" +
       "On PostgreSQL 19+ every row also carries `stats_reset`: the last time THAT relation's " +
       "counters were reset via `pg_stat_reset_single_table_counters()`. Read it before trusting " +
       "anything else in the row -- a reset zeroes live_tuples and dead_tuples AND clears " +

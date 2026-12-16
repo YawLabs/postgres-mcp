@@ -205,6 +205,10 @@ function createServer(): McpServer {
         // by default.
         _meta: buildToolMeta(tool, { requireApproval }),
       },
+      // The wrapper returns a `(input, ctx)` callback: the SDK passes the
+      // per-request ServerContext as the second argument, and the wrapper reads
+      // its `mcpReq.signal` so a cancelled request cancels the running
+      // statement (see api.ts:runWithRequestSignal).
       wrapToolHandler(tool.handler as (input: unknown) => Promise<unknown>, tool.name),
     );
   }

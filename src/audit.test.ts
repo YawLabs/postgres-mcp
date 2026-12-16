@@ -10,11 +10,13 @@ import {
   runReadOnly,
   runReadWrite,
   runReadWriteRollback,
+  runWithRequestSignal,
   shutdown,
   withSharedClient,
 } from "./api.js";
 import {
   auditQuery,
+  auditRefusal,
   getAuditConfig,
   initAudit,
   isAuditEnabled,
@@ -27,6 +29,7 @@ import { activityTools } from "./tools/activity.js";
 import { adminTools } from "./tools/admin.js";
 import { explainTools } from "./tools/explain.js";
 import { healthTools } from "./tools/health.js";
+import { indexAdvisorTools } from "./tools/index-advisor.js";
 import { ioTools } from "./tools/io.js";
 import { queryTools } from "./tools/query.js";
 import { schemaTools } from "./tools/schemas.js";
@@ -1184,6 +1187,393 @@ describe("the server-version probe writes an internal line (#42)", () => {
         assert.equal(entry.sqlstate, "ECONNREFUSED");
         assert.notEqual(entry.sql, probeSql, `${tool.name}: the cached probe must not have run again`);
       }
+    } finally {
+      pg.Pool.prototype.connect = originalConnect;
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// A call refused BEFORE a runner is reached still gets its audit line.
+//
+// api.ts audits a guard refusal because assertReadOnlyStatement runs inside
+// the statement's audited span, so runReadOnly's refusal is already on the
+// trail. pg_explain's early refusals (an EXPLAIN-prefixed statement, a bad
+// option combination, a malformed hypothetical_indexes entry, a blocked
+// function on the analyze+ALLOW_WRITES path) and pg_index_advisor's
+// refuseBlocked all return before any runner exists -- so without
+// auditRefusal they left no line at all, and an operator reading the trail
+// could not tell "the agent asked and was refused" from "the agent asked
+// nothing". auditRefusal writes the one `user` `ok: false` line, carrying the
+// tool name from the AsyncLocalStorage context.
+// ─────────────────────────────────────────────────────────────────────────
+describe("auditRefusal: the line for a call refused before it ran", () => {
+  it("writes one ok:false user line with the sql, param count, and tool", () => {
+    const lines = captureAudit();
+    return runWithAuditTool("pg_explain", () => {
+      auditRefusal("SELECT dblink_exec('x','y')", 2, "PGMCP_BLOCKED");
+      return Promise.resolve();
+    }).then(() => {
+      const entry = parseOnly(lines);
+      assert.equal(entry.source, "user");
+      assert.equal(entry.sql, "SELECT dblink_exec('x','y')");
+      assert.equal(entry.params, 2);
+      assert.equal(entry.rows, null);
+      assert.equal(entry.ok, false);
+      assert.equal(entry.sqlstate, "PGMCP_BLOCKED");
+      assert.equal(entry.tool, "pg_explain");
+      assert.equal(typeof entry.ms, "number");
+    });
+  });
+
+  it("omits sqlstate when no code was supplied, the way a timeout carries none", () => {
+    const lines = captureAudit();
+    auditRefusal("SELECT 1", 0);
+    const entry = parseOnly(lines);
+    assert.equal(entry.ok, false);
+    assert.equal("sqlstate" in entry, false, "no code was supplied, so none may be invented");
+  });
+
+  it("never logs the refusal message (only the code) -- the message quotes caller input", () => {
+    const lines = captureAudit();
+    // The refusal message from a handler names the offending identifier or
+    // option value; passing it to auditRefusal would put that material on the
+    // trail, which the parameter-count rule exists to prevent.
+    auditRefusal("SELECT 1", 0, "PGMCP_BLOCKED");
+    const raw = lines[0]!;
+    assert.equal(raw.includes("Unsupported"), false);
+    assert.equal(raw.includes("Blocked"), false);
+  });
+
+  it("is a no-op when auditing is disabled", () => {
+    // Auditing was never initialized here (beforeEach cleared the env and
+    // reset the module), and no sink is installed -- a call must not throw and
+    // must write nothing.
+    assert.equal(isAuditEnabled(), false);
+    assert.doesNotThrow(() => auditRefusal("SELECT 1", 0, "PGMCP_BLOCKED"));
+  });
+
+  it("redacts under POSTGRES_AUDIT_REDACT, like every other line", () => {
+    const lines = captureAudit({ POSTGRES_AUDIT_LOG: "1", POSTGRES_AUDIT_REDACT: "1" });
+    const sql = "SELECT * FROM t WHERE email = 'user@example.com'";
+    auditRefusal(sql, 0, "PGMCP_BLOCKED");
+    const raw = lines[0]!;
+    const entry = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal("sql" in entry, false);
+    assert.equal(entry.sqlKeyword, "SELECT");
+    assert.equal(entry.sqlSha256, createHash("sha256").update(sql).digest("hex"));
+    assert.equal(raw.includes("user@example.com"), false);
+  });
+
+  it("swallows a sink failure, so the refusal the caller gets back is unchanged", () => {
+    captureAudit();
+    setAuditSinkForTests(() => {
+      throw new Error("sink exploded");
+    });
+    const originalErr = console.error;
+    const warnings: string[] = [];
+    console.error = (msg?: unknown) => {
+      warnings.push(String(msg));
+    };
+    try {
+      assert.doesNotThrow(() => auditRefusal("SELECT 1", 0, "PGMCP_BLOCKED"));
+    } finally {
+      console.error = originalErr;
+    }
+    assert.equal(warnings.length, 1, JSON.stringify(warnings));
+    assert.match(warnings[0]!, /audit log write failed/);
+  });
+});
+
+describe("refused pg_explain and pg_index_advisor calls each write one audit line", () => {
+  const pgExplain = explainTools.find((t) => t.name === "pg_explain")!;
+  const pgIndexAdvisor = indexAdvisorTools.find((t) => t.name === "pg_index_advisor")!;
+  const originalUrl = process.env.DATABASE_URL;
+
+  beforeEach(async () => {
+    await shutdown();
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+  });
+
+  afterEach(async () => {
+    await shutdown();
+    if (originalUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = originalUrl;
+  });
+
+  it("pg_explain: the leading EXPLAIN refusal writes one line tagged with the tool", async () => {
+    const lines = captureAudit();
+    const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+    const res = await wrapped({ sql: "EXPLAIN SELECT 1", params: [1, 2] });
+    assert.equal(res.isError, true);
+    const entry = parseOnly(lines);
+    assert.equal(entry.tool, "pg_explain");
+    assert.equal(entry.source, "user");
+    assert.equal(entry.sql, "EXPLAIN SELECT 1");
+    assert.equal(entry.params, 2, "the param COUNT, as on every user line");
+    assert.equal(entry.rows, null);
+    assert.equal(entry.ok, false);
+  });
+
+  it("pg_explain: bad option combinations and malformed hypothetical_indexes each write one line", async () => {
+    // Every early refusal in the handler -- each one used to return with no
+    // audit record. One call, one line, asserted per refusal shape.
+    const shapes: Record<string, unknown>[] = [
+      { sql: "ANALYZE SELECT 1" },
+      { sql: "SELECT 1", serialize: "nope" },
+      { sql: "SELECT 1", wal: true },
+      { sql: "SELECT 1", analyze: true, generic_plan: true },
+      { sql: "SELECT 1", generic_plan: true, params: [1] },
+      { sql: "SELECT 1", hypothetical_indexes: [{ table: "a.b.c", columns: ["x"] }] },
+      { sql: "SELECT 1", analyze: true, hypothetical_indexes: [{ table: "t", columns: ["a"] }] },
+    ];
+    for (const input of shapes) {
+      resetAuditForTests();
+      const lines = captureAudit();
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped(input);
+      assert.equal(res.isError, true, JSON.stringify(input));
+      const entry = parseOnly(lines);
+      assert.equal(entry.tool, "pg_explain", JSON.stringify(input));
+      assert.equal(entry.source, "user", JSON.stringify(input));
+      assert.equal(entry.sql, input.sql, JSON.stringify(input));
+      assert.equal(entry.ok, false, JSON.stringify(input));
+      assert.equal(entry.rows, null, JSON.stringify(input));
+    }
+  });
+
+  it("pg_explain: the blocked function on the analyze + ALLOW_WRITES path writes one line with PGMCP_BLOCKED", async () => {
+    const originalAllowWrites = process.env.ALLOW_WRITES;
+    process.env.ALLOW_WRITES = "1";
+    resetAuditForTests();
+    const lines = captureAudit();
+    try {
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped({ sql: "SELECT dblink_exec('x', 'y')", analyze: true });
+      assert.equal(res.isError, true);
+      assert.match(res.content[0]!.text, /Blocked: .*dblink_exec/);
+      const entry = parseOnly(lines);
+      assert.equal(entry.tool, "pg_explain");
+      assert.equal(entry.sql, "SELECT dblink_exec('x', 'y')");
+      assert.equal(entry.ok, false);
+      assert.equal(entry.sqlstate, "PGMCP_BLOCKED");
+    } finally {
+      if (originalAllowWrites === undefined) delete process.env.ALLOW_WRITES;
+      else process.env.ALLOW_WRITES = originalAllowWrites;
+    }
+  });
+
+  it("pg_index_advisor: a refused caller-supplied statement writes one line with PGMCP_BLOCKED", async () => {
+    // The refusal happens before ANY statement is sent, so there is no runner
+    // to log it -- refuseBlocked used to return with nothing on the trail.
+    const lines = captureAudit();
+    const wrapped = wrapToolHandler(
+      pgIndexAdvisor.handler as (input: unknown) => Promise<unknown>,
+      pgIndexAdvisor.name,
+    );
+    const res = await wrapped({ statements: ["SELECT set_config('role', 'postgres', false)"] });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0]!.text, /only plans read-only statements/);
+    const entry = parseOnly(lines);
+    assert.equal(entry.tool, "pg_index_advisor");
+    assert.equal(entry.source, "user");
+    assert.equal(entry.sql, "SELECT set_config('role', 'postgres', false)");
+    assert.equal(entry.params, 0);
+    assert.equal(entry.rows, null);
+    assert.equal(entry.ok, false);
+    assert.equal(entry.sqlstate, "PGMCP_BLOCKED");
+  });
+
+  it("pg_explain: an unsupported version-gated option refuses after the probe and writes one user line", async () => {
+    // The version-gated option branch runs after getServerVersionNum(); the
+    // probe succeeded (its own internal line), then the refusal used to leave
+    // nothing on the trail for the call itself.
+    const originalQuery = pg.Pool.prototype.query;
+    pg.Pool.prototype.query = function queryStub(this: pg.Pool) {
+      return Promise.resolve({ rows: [{ v: "120000" }], fields: [], command: "SELECT", rowCount: 1 });
+    } as unknown as typeof pg.Pool.prototype.query;
+    try {
+      const lines = captureAudit();
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped({ sql: "SELECT 1", memory: true });
+      assert.equal(res.isError, true);
+      assert.match(res.content[0]!.text, /requires PostgreSQL 17\+/);
+      const userLines = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(userLines.length, 1, JSON.stringify(lines));
+      assert.equal(userLines[0]!.tool, "pg_explain");
+      assert.equal(userLines[0]!.sql, "SELECT 1");
+      assert.equal(userLines[0]!.ok, false);
+    } finally {
+      pg.Pool.prototype.query = originalQuery;
+    }
+  });
+
+  it("pg_explain: a refused HypoPG probe (runInternal fails) writes one user line", async () => {
+    // The runInternal("... pg_extension WHERE extname = 'hypopg'") probe fails
+    // before anything is sent on the session. The refusal still has to leave
+    // its user line -- the hypothesis check is a refusal the caller saw.
+    const originalQuery = pg.Pool.prototype.query;
+    pg.Pool.prototype.query = function queryStub(this: pg.Pool, sql: string) {
+      if (/SELECT EXISTS[\s\S]*extname = 'hypopg'/.test(String(sql))) {
+        return Promise.reject(Object.assign(new Error("connection lost"), { code: "08006" }));
+      }
+      return Promise.resolve({ rows: [{ v: "180000" }], fields: [], command: "SELECT", rowCount: 1 });
+    } as unknown as typeof pg.Pool.prototype.query;
+    try {
+      process.env.ALLOW_WRITES = "0";
+      const lines = captureAudit();
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped({ sql: "SELECT 1", hypothetical_indexes: [{ table: "t", columns: ["a"] }] });
+      assert.equal(res.isError, true);
+      const userLines = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(userLines.length, 1, JSON.stringify(lines));
+      assert.equal(userLines[0]!.tool, "pg_explain");
+      assert.equal(userLines[0]!.sql, "SELECT 1");
+      assert.equal(userLines[0]!.ok, false);
+    } finally {
+      pg.Pool.prototype.query = originalQuery;
+    }
+  });
+
+  it("pg_explain: hypothetical_indexes on a server without HypoPG writes one user line", async () => {
+    const originalQuery = pg.Pool.prototype.query;
+    pg.Pool.prototype.query = function queryStub(this: pg.Pool, sql: string) {
+      if (/SELECT EXISTS[\s\S]*extname = 'hypopg'/.test(String(sql))) {
+        return Promise.resolve({ rows: [{ installed: false }], fields: [], command: "SELECT", rowCount: 1 });
+      }
+      return Promise.resolve({ rows: [{ v: "180000" }], fields: [], command: "SELECT", rowCount: 1 });
+    } as unknown as typeof pg.Pool.prototype.query;
+    try {
+      const lines = captureAudit();
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped({ sql: "SELECT 1", hypothetical_indexes: [{ table: "t", columns: ["a"] }] });
+      assert.equal(res.isError, true);
+      assert.match(res.content[0]!.text, /requires the HypoPG extension/);
+      const userLines = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(userLines.length, 1, JSON.stringify(lines));
+      assert.equal(userLines[0]!.tool, "pg_explain");
+      assert.equal(userLines[0]!.sql, "SELECT 1");
+      assert.equal(userLines[0]!.ok, false);
+    } finally {
+      pg.Pool.prototype.query = originalQuery;
+    }
+  });
+
+  it("a client-cancelled statement writes one ok:false user line with PGMCP_CANCELLED", async () => {
+    // The audit trail has to tell a client-cancelled statement apart from a
+    // deadline or a normal failure; StatementAbortError's code lands as the
+    // line's sqlstate, the way PGMCP_DEADLINE does for a deadline.
+    const originalPoolConnect = pg.Pool.prototype.connect;
+    const originalClientQuery = pg.Client.prototype.query;
+    const originalClientConnect = pg.Client.prototype.connect;
+    const originalClientEnd = pg.Client.prototype.end;
+    const originalError = console.error;
+    console.error = () => {};
+    const controller = new AbortController();
+    const client = {
+      connection: {
+        stream: {
+          on() {},
+          removeListener() {},
+          destroy() {},
+        },
+      },
+      async query(config: unknown) {
+        const sql = typeof config === "string" ? config : ((config as { text?: string }).text ?? "");
+        if (sql.startsWith("DECLARE")) {
+          setTimeout(() => controller.abort(), 10);
+          return new Promise(() => {});
+        }
+        if (sql.includes("pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    pg.Client.prototype.connect = (() => Promise.resolve()) as unknown as typeof pg.Client.prototype.connect;
+    pg.Client.prototype.query = ((sql: string) =>
+      Promise.resolve({
+        rows: [{ cancelled: String(sql).includes("pg_cancel_backend") }],
+        rowCount: 1,
+      })) as unknown as typeof pg.Client.prototype.query;
+    pg.Client.prototype.end = (() => Promise.resolve()) as typeof pg.Client.prototype.end;
+    try {
+      const lines = captureAudit();
+      const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT stuck()"));
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /cancelled by the client/i);
+      const userLines = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(userLines.length, 1, JSON.stringify(lines));
+      assert.equal(userLines[0]!.sql, "SELECT stuck()");
+      assert.equal(userLines[0]!.ok, false);
+      assert.equal(userLines[0]!.sqlstate, "PGMCP_CANCELLED");
+    } finally {
+      pg.Pool.prototype.connect = originalPoolConnect;
+      pg.Client.prototype.query = originalClientQuery;
+      pg.Client.prototype.connect = originalClientConnect;
+      pg.Client.prototype.end = originalClientEnd;
+      console.error = originalError;
+    }
+  });
+
+  it("writes no line at all when auditing is off", async () => {
+    // resetAuditForTests in beforeEach leaves auditing off with no sink; a
+    // refused call must stay silent, the default posture.
+    const wrappedExplain = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+    const wrappedAdvisor = wrapToolHandler(
+      pgIndexAdvisor.handler as (input: unknown) => Promise<unknown>,
+      pgIndexAdvisor.name,
+    );
+    const written: string[] = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      assert.equal((await wrappedExplain({ sql: "EXPLAIN SELECT 1" })).isError, true);
+      assert.equal((await wrappedAdvisor({ statements: ["SET ROLE postgres"] })).isError, true);
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+    assert.equal(isAuditEnabled(), false);
+    assert.equal(
+      written.some((l) => l.trimStart().startsWith("{")),
+      false,
+      `audit lines leaked: ${JSON.stringify(written)}`,
+    );
+  });
+
+  it("does not double-log: a statement that fails inside runReadOnly is one line, not two", async () => {
+    // pg_explain's analyze path without ALLOW_WRITES runs runReadOnly, whose
+    // guard refusal is audited by api.ts inside the statement's span. The
+    // handler must NOT add its own line there.
+    const lines = captureAudit();
+    const originalConnect = pg.Pool.prototype.connect;
+    let connects = 0;
+    pg.Pool.prototype.connect = function connectStub(this: pg.Pool) {
+      connects++;
+      return Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:1"));
+    } as typeof pg.Pool.prototype.connect;
+    try {
+      const wrapped = wrapToolHandler(pgExplain.handler as (input: unknown) => Promise<unknown>, pgExplain.name);
+      const res = await wrapped({ sql: "SELECT dblink_exec('x', 'y')" });
+      assert.equal(res.isError, true);
+      assert.match(res.content[0]!.text, /Blocked in read-only mode/);
+      const entry = parseOnly(lines);
+      assert.equal(entry.tool, "pg_explain");
+      assert.equal(entry.ok, false);
+      assert.equal(entry.sqlstate, "PGMCP_BLOCKED");
+      // The composed EXPLAIN is the statement api.ts audited, not a second
+      // line from the handler's early-refusal helper.
+      assert.match(String(entry.sql), /^EXPLAIN/, `unexpected line: ${String(entry.sql)}`);
+      assert.equal(connects, 0, "refused before a connection was asked for");
     } finally {
       pg.Pool.prototype.connect = originalConnect;
     }

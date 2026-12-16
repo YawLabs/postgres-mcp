@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatPgError, TERMINATE_OWN_BACKEND_SQL } from "../api.js";
+import { initAudit, resetAuditForTests, setAuditSinkForTests } from "../audit.js";
 import { stubConnect, stubPoolQuery, withStubbedPool } from "../test-helpers/pool-stub.js";
 import {
   applySkipScanGate,
@@ -1136,6 +1137,10 @@ const TIMEOUT = { message: "canceling statement due to statement timeout", code:
 
 interface StubOptions {
   versionNum?: number;
+  /** session standard_conforming_strings reported to the scc check */
+  scc?: string;
+  /** Make the scc probe itself throw (a statement timeout), driving the fail-open path. */
+  failSccProbe?: boolean;
   hypopgInstalled?: boolean;
   /** Total Cost the baseline EXPLAIN reports, before any hypothetical index. */
   baselineCost?: number;
@@ -1307,6 +1312,8 @@ async function withStubbedServer<T>(options: StubOptions, fn: (session: StubSess
     failTeardownRollbackToAt = [],
     refuseTerminate = false,
     columns = ["id", "status", "created_at"],
+    scc = "on",
+    failSccProbe = false,
   } = options;
 
   const statements: StubStatement[] = [];
@@ -1425,6 +1432,10 @@ async function withStubbedServer<T>(options: StubOptions, fn: (session: StubSess
       if (refuseTerminate) throw pgError("permission denied to terminate process", "42501");
       killSocket();
       throw pgError("terminating connection due to administrator command", "57P01");
+    }
+    if (sql.includes("current_setting('standard_conforming_strings')")) {
+      if (failSccProbe) throw timeout();
+      return ok("SELECT", [{ standard_conforming_strings: scc }]);
     }
     if (sql.startsWith("BEGIN")) {
       if (failBegin) throw abortedError();
@@ -1652,31 +1663,49 @@ describe("pg_index_advisor input guards", () => {
       { query: "SET statement_timeout = 0", calls: "500" },
       { query: "SELECT * FROM users WHERE status = 'active'", calls: "100" },
     ];
-    await withStubbedServer({ topQueries }, async () => {
-      const result = (await pgIndexAdvisor.handler({})) as {
-        ok: boolean;
-        error?: string;
-        data?: {
-          _warnings?: string[];
-          statements?: { sql: string; calls: string; baseline_cost: number | null; planned: boolean }[];
-          baseline_workload_cost?: number;
+    // The skip is a warning, not a refusal: the caller never supplied the
+    // blocked row, so no source:"user" PGMCP_BLOCKED line may be written for
+    // it (refuseBlocked's `audit` flag is false on this pass).
+    resetAuditForTests();
+    process.env.POSTGRES_AUDIT_LOG = "1";
+    initAudit();
+    const auditLines: string[] = [];
+    setAuditSinkForTests((line) => auditLines.push(line));
+    try {
+      await withStubbedServer({ topQueries }, async () => {
+        const result = (await pgIndexAdvisor.handler({})) as {
+          ok: boolean;
+          error?: string;
+          data?: {
+            _warnings?: string[];
+            statements?: { sql: string; calls: string; baseline_cost: number | null; planned: boolean }[];
+            baseline_workload_cost?: number;
+          };
         };
-      };
-      assert.equal(result.ok, true, `expected the call to proceed, got: ${result.error}`);
-      const warning = result.data?._warnings?.find((w) => /only plans read-only statements/.test(w));
-      assert.ok(warning, `no skip warning in ${JSON.stringify(result.data?._warnings)}`);
-      assert.ok(warning.includes("SET statement_timeout"), `warning does not name the row: ${warning}`);
+        assert.equal(result.ok, true, `expected the call to proceed, got: ${result.error}`);
+        const warning = result.data?._warnings?.find((w) => /only plans read-only statements/.test(w));
+        assert.ok(warning, `no skip warning in ${JSON.stringify(result.data?._warnings)}`);
+        assert.ok(warning.includes("SET statement_timeout"), `warning does not name the row: ${warning}`);
 
-      const reported = result.data?.statements ?? [];
-      assert.equal(reported.length, 1, `blocked row still in the workload: ${JSON.stringify(reported)}`);
-      assert.ok(
-        !reported.some((s) => s.sql.includes("SET statement_timeout")),
-        `planned statements include the blocked row: ${JSON.stringify(reported)}`,
-      );
-      // Stub baseline cost is 1000; only the 100-call row survives. Had the
-      // 500-call SET row been kept, its weight alone would add 500_000 here.
-      assert.equal(result.data?.baseline_workload_cost, 100_000);
-    });
+        const reported = result.data?.statements ?? [];
+        assert.equal(reported.length, 1, `blocked row still in the workload: ${JSON.stringify(reported)}`);
+        assert.ok(
+          !reported.some((s) => s.sql.includes("SET statement_timeout")),
+          `planned statements include the blocked row: ${JSON.stringify(reported)}`,
+        );
+        // Stub baseline cost is 1000; only the 100-call row survives. Had the
+        // 500-call SET row been kept, its weight alone would add 500_000 here.
+        assert.equal(result.data?.baseline_workload_cost, 100_000);
+
+        const refusals = auditLines
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .filter((e) => e.source === "user" && e.sqlstate === "PGMCP_BLOCKED");
+        assert.deepEqual(refusals, [], "a skipped pg_stat_statements row is not a refused caller statement");
+      });
+    } finally {
+      resetAuditForTests();
+      delete process.env.POSTGRES_AUDIT_LOG;
+    }
   });
 
   it("filters NULL and '<insufficient privilege>' query text in SQL, ahead of the LIMIT", async () => {
@@ -2931,6 +2960,75 @@ describe("pg_index_advisor end-to-end against a stubbed server", () => {
       assert.equal(result.ok, false);
       assert.match(result.error ?? "", /pass `statements` explicitly/);
       assert.match(result.error ?? "", /CREATE EXTENSION pg_stat_statements;/);
+    });
+  });
+});
+
+describe("pg_index_advisor: standard_conforming_strings check before trusting the guard scan", () => {
+  it("runs a backslash workload on a session with standard_conforming_strings=on", async () => {
+    await withStubbedServer({ scc: "on" }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({
+        statements: ["SELECT * FROM users WHERE status = 'a\\'b'"],
+      })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, true, result.error);
+      assert.ok(session.sent("standard_conforming_strings") > 0, "the setting must have been read");
+      assert.ok(session.sent("EXPLAIN") > 0, "the workload must have been planned");
+    });
+  });
+
+  it("an scc probe that errors fails the call rather than planning on an aborted transaction", async () => {
+    // The probe runs inside the open transaction, so a failed read aborts it
+    // (25P02) -- the same shape a real postgres produces. The handler's
+    // `scs.ok ? value : undefined` branch reads a failed probe as "unknown"
+    // (on), which does not let the call proceed: the next statement,
+    // hypopg_reset, is refused in the aborted transaction and the call fails.
+    // Pinned so that a future change cannot turn a failed probe into a
+    // silent green run over a session whose setting was never confirmed.
+    await withStubbedServer({ scc: "off", failSccProbe: true }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({
+        statements: ["SELECT * FROM users WHERE status = 'a\\'b'"],
+      })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /25P02/);
+      assert.ok(session.sent("standard_conforming_strings") > 0, "the probe was attempted");
+      assert.equal(session.sent("EXPLAIN"), 0, "no plan may be built on an unconfirmed session");
+    });
+  });
+
+  it("leaves the connection healthy (no discard) after an scc refusal", async () => {
+    await withStubbedServer({ scc: "off" }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({
+        statements: ["SELECT * FROM users WHERE status = 'a\\'b'"],
+      })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /standard_conforming_strings="off"/);
+      assert.deepEqual(session.releases, [undefined], "the checkout goes back healthy, not discarded");
+      assert.equal(session.inTransaction(), false, "the transaction was rolled back");
+    });
+  });
+
+  it("refuses a backslash statement on a session with standard_conforming_strings=off", async () => {
+    await withStubbedServer({ scc: "off" }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({
+        statements: ["SELECT * FROM users WHERE status = 'a\\'b'"],
+      })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /standard_conforming_strings="off"/);
+      // The refusal is inside the transaction, so the teardown must have rolled
+      // it back (an exact ROLLBACK, not a ROLLBACK TO SAVEPOINT) and the
+      // connection is not discarded.
+      assert.equal(session.statements.filter((s) => s.sql === "ROLLBACK").length, 1);
+      assert.equal(session.count("EXPLAIN"), 0, "no EXPLAIN may run on a session the scanner disagrees with");
+    });
+  });
+
+  it("does not check the setting when no workload statement carries a backslash", async () => {
+    await withStubbedServer({ scc: "off" }, async (session) => {
+      const result = (await pgIndexAdvisor.handler({
+        statements: ["SELECT * FROM users WHERE status = 'active'"],
+      })) as { ok: boolean; error?: string };
+      assert.equal(result.ok, true, result.error);
+      assert.equal(session.count("standard_conforming_strings"), 0);
     });
   });
 });

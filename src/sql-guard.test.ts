@@ -228,6 +228,38 @@ describe("findBlockedFunction", () => {
     assert.equal(findBlockedFunction("SELECT E'a\\'b', dblink('y')"), "dblink");
   });
 
+  it("refuses the whole pg_ls_* server-directory family, called or via attribute notation", () => {
+    // pg_ls_dir was the only member listed, so every sibling postgres added to
+    // the family -- each one a listing of a server directory the role has no
+    // business reading through a read-only transaction -- sailed past the
+    // guard. The prefix rule covers the ones named here and any member a future
+    // PostgreSQL adds (pg_ls_summariesdir joined in 17).
+    const family = [
+      "pg_ls_waldir",
+      "pg_ls_logdir",
+      "pg_ls_tmpdir",
+      "pg_ls_archive_statusdir",
+      "pg_ls_logicalsnapdir",
+      "pg_ls_logicalmapdir",
+      "pg_ls_replslotdir",
+      "pg_ls_summariesdir",
+    ];
+    for (const name of family) {
+      assert.equal(findBlockedFunction(`SELECT ${name}()`), name, `${name}() was not blocked`);
+      // Attribute notation: postgres runs `(arg).fn` as `fn(arg)` (measured on
+      // PG18), so no parenthesis is needed to make it a call.
+      assert.equal(findBlockedFunction(`SELECT ('x'::text).${name}`), name, `(arg).${name} was not blocked`);
+      assert.equal(findBlockedFunction(`SELECT pg_catalog.${name}()`), name, `pg_catalog.${name}() was not blocked`);
+    }
+    // A name that merely CONTAINS the family string is not a member of it:
+    // the prefix is anchored at the start of the identifier and the rule only
+    // matches a call (or attribute notation), so a user column keeps working.
+    assert.equal(findBlockedFunction("SELECT my_pg_ls_dir_col FROM t"), null);
+    assert.equal(findBlockedFunction("SELECT my_pg_ls_dir_col(1)"), null);
+    assert.equal(findBlockedFunction("SELECT pg_ls_waldir FROM t"), null);
+    assert.equal(findBlockedFunction("SELECT pg_ls_dir_count FROM t"), null);
+  });
+
   it("is enforced by assertReadOnlyStatement with a fix in the message", () => {
     assert.throws(() => assertReadOnlyStatement("SELECT dblink_exec('x', 'DELETE FROM t')"), /real boundary/);
   });

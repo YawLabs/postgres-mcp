@@ -27,6 +27,9 @@ const LIMIT_KEYS = [
   "POSTGRES_POOL_MAX",
   "POSTGRES_QUERY_DEADLINE_MS",
   "POSTGRES_STATEMENT_TIMEOUT_MS",
+  // Set by the analyze+ALLOW_WRITES refusal case; restored with the rest so a
+  // later case does not inherit writes enabled.
+  "ALLOW_WRITES",
 ] as const;
 
 const pgReadonly = queryTools.find((t) => t.name === "pg_readonly");
@@ -124,6 +127,29 @@ describe("integration: security limits", { skip: !integrationEnabled() }, () => 
     assert.match(String(res.data?.plan), /Seq Scan/);
   });
 
+  it("pg_explain refuses a blocked function under analyze + ALLOW_WRITES, so nothing runs", async () => {
+    // The analyze+ALLOW_WRITES branch routes through runReadWriteRollback,
+    // which is not read-only and so has no statement guard inside api.ts. The
+    // handler checks the caller's inner SQL before composing the EXPLAIN, so
+    // the function is refused and never executes. pg_terminate_backend on this
+    // server's own backend is the proof: had it run, the connection would be
+    // gone and the call below would fail.
+    process.env.ALLOW_WRITES = "1";
+    for (const sql of [
+      "SELECT pg_terminate_backend(pg_backend_pid())",
+      "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
+      "SELECT pg_ls_waldir()",
+    ]) {
+      const res = (await pgExplain.handler({ sql, analyze: true })) as Res;
+      assert.equal(res.ok, false, sql);
+      assert.match(res.error ?? "", /Blocked: /, sql);
+    }
+    // A read under analyze + ALLOW_WRITES still works, on the connection the
+    // refused terminate named, which is therefore still alive.
+    const ok = (await pgExplain.handler({ sql: `SELECT * FROM ${SCHEMA}.t`, analyze: true })) as Res;
+    assert.equal(ok.ok, true, ok.error);
+  });
+
   it("pg_readonly refuses the escapes without reaching the server", async () => {
     for (const sql of [
       "SET ROLE postgres",
@@ -133,6 +159,11 @@ describe("integration: security limits", { skip: !integrationEnabled() }, () => 
       `COPY ${SCHEMA}.t TO PROGRAM 'not-run'`,
       "SELECT set_config('statement_timeout', '0', true)",
       "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
+      // The pg_ls_* server-directory family, including the members the guard
+      // used to miss (pg_ls_waldir, pg_ls_logdir, pg_ls_replslotdir, ...).
+      "SELECT pg_ls_waldir()",
+      "SELECT pg_ls_logdir()",
+      "SELECT ('x'::text).pg_ls_tmpdir",
     ]) {
       const res = await readonly(sql);
       assert.equal(res.ok, false, sql);
@@ -257,5 +288,40 @@ describe("integration: security limits", { skip: !integrationEnabled() }, () => 
     const text = lines.join("\n");
     assert.match(text, /NOT effectively read-only/, text);
     assert.match(text, /can SET ROLE to [^\n]*\bpg_monitor\b/, text);
+  });
+
+  // The session-level escape the read-only guard cannot see in the text: with
+  // standard_conforming_strings=off a backslash in a plain literal escapes the
+  // next character on the server, so a statement the scanner approved can mean
+  // something else. api.ts reads the setting in the same round trip as the
+  // backend pid and REFUSES a backslash statement on such a session; a
+  // statement with no backslash is parsed identically either way and still runs.
+  it("refuses a backslash statement on a live session with standard_conforming_strings=off", async (t) => {
+    // PostgreSQL 19 removed standard_conforming_strings=off (0A000 "non-standard
+    // string literals are not supported", measured on 19.0 at role and session
+    // level), so only an older server can be put in the state this test checks.
+    const off = new URL(originalUrl);
+    off.searchParams.append("options", "-c standard_conforming_strings=off");
+    const oldUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = off.toString();
+    await shutdown();
+
+    const probe = await runReadOnly("SELECT 1 AS n");
+    if (!probe.ok && /0A000/.test(probe.error ?? "")) {
+      await shutdown();
+      process.env.DATABASE_URL = oldUrl;
+      t.skip("PostgreSQL 19+ refuses standard_conforming_strings=off (0A000); nothing to stage here");
+      return;
+    }
+    assert.equal(probe.ok, true, probe.error);
+
+    const refused = await runReadOnly("SELECT 'a\\'b'");
+    assert.equal(refused.ok, false, "a backslash statement must be refused on an scc=off session");
+    assert.match(refused.error ?? "", /standard_conforming_strings="off"/);
+
+    // A statement with no backslash is parsed identically under either setting,
+    // so the refusal must be scoped to the backslash case only.
+    const plain = await runReadOnly("SELECT 1 AS n");
+    assert.equal(plain.ok, true, plain.error);
   });
 });

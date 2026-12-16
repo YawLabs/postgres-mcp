@@ -514,4 +514,77 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
   it("the description mentions table and column comments", () => {
     assert.match(pgDescribeTable.description, /`comment`/);
   });
+
+  it("the description says the per-relation lists are uncapped", () => {
+    // pg_describe_table describes ONE relation, so its lists are deliberately
+    // not capped by a `limit` -- the description says so rather than leaving a
+    // caller to assume a hidden cap.
+    assert.match(pgDescribeTable.description, /are NOT capped/);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// The schema list tools that used to be unbounded. Each takes an optional
+// `limit` (default 200, max 1000) bound as a SQL LIMIT, and its description
+// says results are capped. Stubbed POOL query -- all three run through
+// runInternal.
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("pg_list_views / pg_list_functions / pg_list_extensions limit (stubbed pool, no live DB)", () => {
+  const pgListViews = schemaTools.find((t) => t.name === "pg_list_views")!;
+  const pgListFunctions = schemaTools.find((t) => t.name === "pg_list_functions")!;
+  const pgListExtensions = schemaTools.find((t) => t.name === "pg_list_extensions")!;
+  useStubbedPool();
+
+  async function runAndCapture(tool: (typeof schemaTools)[number], input: unknown) {
+    let sql = "";
+    let params: unknown[] = [];
+    stubPoolQuery(async (text, p) => {
+      sql = text;
+      params = p;
+      return { rows: [] };
+    });
+    const res = (await tool.handler(input as never)) as { ok: boolean };
+    assert.equal(res.ok, true);
+    return { sql, params };
+  }
+
+  it("pg_list_views binds limit as $2 after the schema", async () => {
+    const { sql, params } = await runAndCapture(pgListViews, {});
+    assert.match(sql, /ORDER BY c\.relname\n\s+LIMIT \$2/);
+    assert.deepEqual(params, ["public", 200]);
+    const explicit = await runAndCapture(pgListViews, { limit: 5 });
+    assert.deepEqual(explicit.params, ["public", 5]);
+  });
+
+  it("pg_list_functions binds limit as $2 after the schema", async () => {
+    const { sql, params } = await runAndCapture(pgListFunctions, {});
+    assert.match(sql, /ORDER BY p\.proname, p\.oid\n\s+LIMIT \$2/);
+    assert.deepEqual(params, ["public", 200]);
+    const explicit = await runAndCapture(pgListFunctions, { limit: 5 });
+    assert.deepEqual(explicit.params, ["public", 5]);
+  });
+
+  it("pg_list_extensions binds limit as $1 and defaults to 200 for bare direct calls", async () => {
+    // Bare call (no argument) -- the handler takes an OPTIONAL input because it
+    // used to take none; `undefined` would otherwise be cast and destructured.
+    const { sql, params } = await runAndCapture(pgListExtensions, undefined);
+    assert.match(sql, /ORDER BY e\.extname\n\s+LIMIT \$1/);
+    assert.deepEqual(params, [200]);
+    const explicit = await runAndCapture(pgListExtensions, { limit: 5 });
+    assert.deepEqual(explicit.params, [5]);
+  });
+
+  for (const [name, tool] of [
+    ["pg_list_views", pgListViews],
+    ["pg_list_functions", pgListFunctions],
+    ["pg_list_extensions", pgListExtensions],
+  ] as const) {
+    it(`${name}: description says capped at limit, and the schema bounds it 1..1000`, () => {
+      assert.match(tool.description, /capped at `limit` \(default 200, max 1000\)/);
+      assert.equal(tool.inputSchema.safeParse({ limit: 1000 }).success, true);
+      assert.equal(tool.inputSchema.safeParse({ limit: 1001 }).success, false);
+      assert.equal(tool.inputSchema.safeParse({ limit: 0 }).success, false);
+    });
+  }
 });

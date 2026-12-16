@@ -362,6 +362,41 @@ export async function auditQuery<T>(
 }
 
 /**
+ * One audit line for a statement this server REFUSED before sending it.
+ *
+ * `runReadOnly`'s refusal of a blocked statement is recorded by
+ * {@link auditQuery} on api.ts's user-SQL path, because the guard runs inside
+ * the statement's audited span. The tool handlers that refuse a call up front
+ * -- before any runner is reached -- do not pass through that span: pg_explain
+ * rejects a pre-prefixed `EXPLAIN`, a bad option combination or a malformed
+ * `hypothetical_indexes` entry, and pg_index_advisor rejects a statement its
+ * read-only guard will not plan. Without this helper those calls wrote no line
+ * at all, which is the one thing an audit trail must not do for a refusal the
+ * operator asked it to catch.
+ *
+ * Shape: `source: "user"` (the caller supplied the statement), the sql fields
+ * (redacted to keyword+hash under POSTGRES_AUDIT_REDACT like any other line),
+ * `params` as the COUNT only, `rows: null`, `ok: false`, and the tool name from
+ * the AsyncLocalStorage context. `ms` is 0: nothing ran, so there is no
+ * round trip to time.
+ *
+ * `sqlstate`, when given, is the refusal's CODE and never its message: the
+ * message quotes the caller's input back (identifiers, option values), which is
+ * the same material the parameter-count rule exists to keep out of the trail.
+ * A read-only statement refusal passes PGMCP_BLOCKED so it reads exactly like
+ * the same refusal raised inside api.ts's audited span; a refusal that is not
+ * the statement guard (a malformed option, a bad `hypothetical_indexes` entry)
+ * passes none, the way a connect timeout carries no code.
+ *
+ * No-op when auditing is disabled, and swallows a sink failure like
+ * {@link auditQuery} does -- an audit write must never change the refusal the
+ * caller gets back.
+ */
+export function auditRefusal(sql: string, paramCount: number, sqlstate?: string): void {
+  record({ source: "user", sql, paramCount, ok: false, durationMs: 0, rowCount: null, sqlstate });
+}
+
+/**
  * Test-only. Closes any open sink and returns the module to its pre-init state
  * so a test can exercise a different env. Not part of the public API.
  *

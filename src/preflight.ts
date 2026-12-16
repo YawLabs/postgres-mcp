@@ -33,7 +33,28 @@ const DANGEROUS_ROLES = [
  * The call-level risk of plain dblink is covered by the statement guard
  * (src/sql-guard.ts), which refuses direct dblink* calls outright.
  */
-const RISKY_FUNCTIONS = ["dblink_connect_u", "lo_export", "lo_import", "pg_read_binary_file", "pg_read_file"];
+const RISKY_FUNCTIONS = [
+  "dblink_connect_u",
+  "lo_export",
+  "lo_import",
+  // The pg_ls_* directory readers: postgres grants EXECUTE on most of them to
+  // pg_monitor rather than PUBLIC (measured on 19.0: pg_ls_dir is the superuser
+  // only, the rest are postgres + pg_monitor), so a plain `GRANT pg_read_all_data`
+  // role still gets the clean verdict and only a role that can really list
+  // server directories warns. The list is the family as of PostgreSQL 19; the
+  // statement guard (src/sql-guard.ts) refuses the whole `pg_ls_` prefix.
+  "pg_ls_archive_statusdir",
+  "pg_ls_dir",
+  "pg_ls_logdir",
+  "pg_ls_logicalmapdir",
+  "pg_ls_logicalsnapdir",
+  "pg_ls_replslotdir",
+  "pg_ls_summariesdir",
+  "pg_ls_tmpdir",
+  "pg_ls_waldir",
+  "pg_read_binary_file",
+  "pg_read_file",
+];
 
 const sqlList = (items: string[]): string => items.map((i) => `'${i}'`).join(", ");
 

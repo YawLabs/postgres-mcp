@@ -97,6 +97,31 @@ describe("analyzeRole", () => {
     assert.match(ROLE_PREFLIGHT_SQL, /LIMIT 20/);
   });
 
+  it("warns about every pg_ls_* server-directory reader the role can execute", () => {
+    // pg_ls_dir was listed but its siblings were not, so a role holding
+    // pg_monitor (or any explicit grant) could list server directories with no
+    // warning. The family is listed by name where it exists as of PG19; the
+    // statement guard (src/sql-guard.ts) refuses the whole prefix.
+    for (const fn of [
+      "pg_ls_dir",
+      "pg_ls_waldir",
+      "pg_ls_logdir",
+      "pg_ls_tmpdir",
+      "pg_ls_archive_statusdir",
+      "pg_ls_logicalsnapdir",
+      "pg_ls_logicalmapdir",
+      "pg_ls_replslotdir",
+      "pg_ls_summariesdir",
+    ]) {
+      assert.match(ROLE_PREFLIGHT_SQL, new RegExp(`'${fn}'`), `${fn} is not in the preflight function list`);
+    }
+    // And each one actually produces a finding when the role can execute it.
+    assert.match(
+      analyzeRole({ ...leastPrivilege, risky_functions: ["pg_ls_waldir"] }, false).join("\n"),
+      /can execute pg_ls_waldir/,
+    );
+  });
+
   it("keeps granted-by-default dblink functions out of the risky list", () => {
     // EXECUTE on plain dblink* is PUBLIC by default, so has_function_privilege is
     // true for every role -- a guaranteed false WARNING on the recommended

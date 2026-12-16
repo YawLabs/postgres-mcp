@@ -14,6 +14,7 @@ import {
   runReadOnly,
   runReadWrite,
   runReadWriteRollback,
+  runWithRequestSignal,
   shutdown,
 } from "./api.js";
 import { initAudit, resetAuditForTests, setAuditSinkForTests } from "./audit.js";
@@ -192,6 +193,30 @@ describe("user SQL limits (fake client)", () => {
       assert.match(verbose.error ?? "", /verbose: true/);
       const hidden = (await pgExplain.handler({ sql: "/* c */ EXPLAIN SELECT 1" })) as { error?: string };
       assert.match(hidden.error ?? "", /not an EXPLAIN statement/);
+    });
+
+    it("refuses a blocked function on the analyze + ALLOW_WRITES path before any connection", async () => {
+      // With ALLOW_WRITES=1 and analyze: true the handler routes through
+      // runReadWriteRollback, which is NOT read-only and so never calls
+      // assertReadOnlyStatement -- the one path that EXECUTES the statement.
+      // Without the handler's own findBlockedFunction check, dblink_exec ran
+      // for real during EXPLAIN ANALYZE.
+      process.env.ALLOW_WRITES = "1";
+      const client = makeClient();
+      use(client);
+      for (const sql of [
+        "SELECT dblink_exec('x', 'y')",
+        "SELECT pg_terminate_backend(1)",
+        "SELECT set_config('role', 'postgres', false)",
+        "SELECT pg_ls_waldir()",
+        "SELECT ('/etc/passwd'::text).pg_read_file",
+      ]) {
+        const res = (await pgExplain.handler({ sql, analyze: true })) as { ok: boolean; error?: string };
+        assert.equal(res.ok, false, sql);
+        assert.match(res.error ?? "", /Blocked: /, sql);
+      }
+      assert.equal(connects, 0, "a blocked statement reached the server");
+      assert.deepEqual(client.statements, []);
     });
 
     it("always sends an option list, so nothing after EXPLAIN can read as an option", async () => {
@@ -435,6 +460,72 @@ describe("user SQL limits (fake client)", () => {
       assert.match(done.error ?? "", /backend 4242 was terminated/);
       assert.deepEqual(calls, [{ sql: "SELECT pg_terminate_backend($1) AS terminated", params: [BACKEND_PID] }]);
       assert.equal(client.releases.length, 1, "released exactly once, after the outcome was reported");
+    });
+  });
+
+  describe("client-side request cancellation", () => {
+    function stubCanceller(behaviour: { connect?: () => Promise<void>; cancelled?: boolean }) {
+      const calls: { sql: string; params: unknown[] }[] = [];
+      pg.Client.prototype.connect = (() =>
+        behaviour.connect ? behaviour.connect() : Promise.resolve()) as unknown as typeof pg.Client.prototype.connect;
+      pg.Client.prototype.query = ((sql: string, params: unknown[]) => {
+        calls.push({ sql, params });
+        return Promise.resolve({ rows: [{ cancelled: behaviour.cancelled ?? true }], rowCount: 1 });
+      }) as unknown as typeof pg.Client.prototype.query;
+      pg.Client.prototype.end = (() => Promise.resolve()) as typeof pg.Client.prototype.end;
+      return calls;
+    }
+
+    const stuck = () => makeClient((sql) => (sql.startsWith("DECLARE") ? hang() : undefined));
+
+    it("cancels the backend with pg_cancel_backend and discards the connection", async () => {
+      const controller = new AbortController();
+      const calls = stubCanceller({});
+      const client = stuck();
+      use(client);
+      setTimeout(() => controller.abort(), 20);
+      const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT stubborn()"));
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /Request was cancelled by the client/);
+      assert.match(res.error ?? "", /backend 4242 was cancelled/);
+      assert.deepEqual(calls, [{ sql: "SELECT pg_cancel_backend($1) AS cancelled", params: [BACKEND_PID] }]);
+      assert.equal(client.socket.destroyed, true, "the socket is closed");
+      assert.ok(client.releases[0] instanceof Error, "the aborted connection is discarded, not pooled");
+    });
+
+    it("says so when the backend could not be cancelled (connect rejects)", async () => {
+      const controller = new AbortController();
+      stubCanceller({ connect: () => Promise.reject(new Error("too many connections")) });
+      const client = stuck();
+      use(client);
+      setTimeout(() => controller.abort(), 20);
+      const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT stubborn()"));
+      assert.match(res.error ?? "", /backend 4242 could NOT be cancelled/);
+      assert.equal(client.socket.destroyed, true);
+    });
+
+    it("still returns when BEGIN hangs, with no backend to name", async () => {
+      const controller = new AbortController();
+      stubCanceller({});
+      const client = makeClient((sql) => (sql.startsWith("BEGIN") ? hang() : undefined));
+      use(client);
+      setTimeout(() => controller.abort(), 20);
+      const res = await runWithRequestSignal(controller.signal, () => runReadOnly("SELECT 1"));
+      assert.match(res.error ?? "", /could not be identified/);
+    });
+
+    it("applies to the write path (runReadWrite)", async () => {
+      process.env.ALLOW_WRITES = "1";
+      const controller = new AbortController();
+      const calls = stubCanceller({});
+      const client = stuck();
+      use(client);
+      setTimeout(() => controller.abort(), 20);
+      const res = await runWithRequestSignal(controller.signal, () => runReadWrite("UPDATE t SET a = stubborn()"));
+      assert.match(res.error ?? "", /Request was cancelled by the client/);
+      assert.ok(!client.statements.includes("COMMIT"), "nothing may be committed after a cancel");
+      assert.deepEqual(calls, [{ sql: "SELECT pg_cancel_backend($1) AS cancelled", params: [BACKEND_PID] }]);
+      delete process.env.ALLOW_WRITES;
     });
   });
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import pg from "pg";
-import { runReadOnly, shutdown, withSharedClient } from "./api.js";
+import { currentRequestSignal, runReadOnly, shutdown, withSharedClient } from "./api.js";
 import { type McpToolResponse, wrapToolHandler } from "./mcp-wrapper.js";
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -195,7 +195,13 @@ describe("wrapToolHandler: a THROWN exception -> its own isError block", () => {
     }, "pg_test");
     const res = await wrapped({});
     assert.equal(res.isError, true);
-    assert.equal(res.content[0]!.text, "Error: connect ECONNREFUSED ::1:5432; connect ECONNREFUSED 127.0.0.1:5432");
+    // formatPgError, not bare errorMessage: the message carries the SQLSTATE
+    // code and any hint text, matching the runners' own `{ ok: false }` errors
+    // (a withSharedClient connect failure lands here).
+    assert.equal(
+      res.content[0]!.text,
+      "Error: connect ECONNREFUSED ::1:5432; connect ECONNREFUSED 127.0.0.1:5432 (code: ECONNREFUSED)",
+    );
   });
 });
 
@@ -643,5 +649,39 @@ describe("index.ts wrapper shapes a withSharedClient connect throw into an error
     assert.equal(res.content[0]!.type, "text");
     assert.match(res.content[0]!.text, /^Error: /);
     assert.match(res.content[0]!.text, /pool could not acquire a client/);
+  });
+});
+
+describe("wrapToolHandler: the MCP request signal reaches the handler", () => {
+  it("establishes ctx.mcpReq.signal for the handler call", async () => {
+    const controller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const wrapped = wrapToolHandler(async () => {
+      seen = currentRequestSignal();
+      return { ok: true, data: [] };
+    }, "pg_test");
+    await wrapped({}, { mcpReq: { signal: controller.signal } });
+    assert.equal(seen, controller.signal);
+  });
+
+  it("accepts a top-level signal on ctx too", async () => {
+    const controller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const wrapped = wrapToolHandler(async () => {
+      seen = currentRequestSignal();
+      return { ok: true, data: [] };
+    }, "pg_test");
+    await wrapped({}, { signal: controller.signal });
+    assert.equal(seen, controller.signal);
+  });
+
+  it("leaves the signal undefined when no ctx is passed (direct handler calls)", async () => {
+    let seen: AbortSignal | undefined = new AbortController().signal;
+    const wrapped = wrapToolHandler(async () => {
+      seen = currentRequestSignal();
+      return { ok: true, data: [] };
+    }, "pg_test");
+    await wrapped({});
+    assert.equal(seen, undefined);
   });
 });

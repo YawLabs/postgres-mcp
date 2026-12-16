@@ -526,9 +526,11 @@ export const statsTools = [
       "unknown and the counts prove nothing. This list is only trustworthy once the reset age " +
       "comfortably exceeds the slowest cycle that could use the index - a monthly report, a " +
       "quarterly close, a yearly job, a failover-only query path.\n" +
-      "PRIMARY KEY, UNIQUE and EXCLUDE-constraint indexes are already excluded from these " +
-      "results: they enforce a constraint and stay load-bearing at zero scans, so they never " +
-      "appear here and their absence is not evidence of anything.\n" +
+      "PRIMARY KEY, EXCLUDE-constraint and ALL UNIQUE indexes are already excluded from these " +
+      "results: they enforce uniqueness and stay load-bearing at zero scans, so they never " +
+      "appear here and their absence is not evidence of anything. That covers every unique " +
+      "index, including a standalone `CREATE UNIQUE INDEX` that backs no constraint -- such an " +
+      "index still enforces uniqueness on every write, so it is never a drop candidate here.\n" +
       "On PostgreSQL 16+ each row also carries `last_idx_scan`, the timestamp of the most " +
       "recent scan (null = never scanned since the reset). 'Not scanned since 2026-02-14' is a " +
       "far better basis for a decision than a bare count.\n" +

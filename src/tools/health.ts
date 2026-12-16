@@ -10,14 +10,18 @@ export const healthTools = [
       "`max_connections`, active queries with their wait events, a pg_stat_database rollup, and " +
       "table count. Useful as a connection sanity check and to spot runaway queries, " +
       "connection-cap pressure, and lock/IO waits.\n" +
-      "- connections: `total` for the CURRENT database, broken down into `active` / `idle` / " +
+      "- connections: `total` counts CLIENT sessions in the CURRENT database (background " +
+      "processes such as autovacuum workers are excluded), broken down into `active` / `idle` / " +
       "`idle_in_transaction` / `idle_in_transaction_aborted` / `other` (starting, fastpath " +
       "function call, disabled) / `state_unavailable` -- those six sum to `total`. " +
       "`idle_in_transaction_aborted` is called out separately because it holds locks and blocks " +
-      "vacuum while doing no work and will never commit. `state_unavailable` counts sessions whose " +
-      "`state` reads NULL because the role lacks pg_read_all_stats / pg_monitor membership; a " +
+      "vacuum while doing no work and will never commit. `state_unavailable` counts CLIENT " +
+      "sessions in this database whose `state` reads NULL, which is what postgres reports for " +
+      "another role's session when the caller lacks pg_read_all_stats / pg_monitor membership; a " +
       "non-zero value means every other bucket is under-counted by at least that much, so do NOT " +
-      "read `active: 0` next to it as an idle database. Plus " +
+      "read `active: 0` next to it as an idle database. (An autovacuum worker attached to this " +
+      "database also has a NULL `state` between tables, which is why non-client backends are " +
+      "kept out of `total` and every bucket rather than inflating `state_unavailable`.) Plus " +
       "`cluster_client_backends` (client backends across ALL databases -- those are what " +
       "actually consume connection slots), `max_connections`, `superuser_reserved_connections`, " +
       "and `used_fraction` (cluster_client_backends / max_connections). A raw connection count " +
@@ -82,7 +86,9 @@ export const healthTools = [
         .optional(),
       connections: z
         .object({
-          total: z.string().describe("Sessions in the CURRENT database. The six state buckets below sum to this."),
+          total: z
+            .string()
+            .describe("Client sessions in the CURRENT database. The six state buckets below sum to this."),
           active: z.string(),
           idle: z.string(),
           idle_in_transaction: z.string(),
@@ -93,8 +99,10 @@ export const healthTools = [
           state_unavailable: z
             .string()
             .describe(
-              "Sessions whose `state` read NULL for lack of pg_read_all_stats / pg_monitor. Non-zero " +
-                "means every other bucket is under-counted -- do NOT read `active: 0` beside it as an idle database.",
+              "CLIENT sessions whose `state` read NULL, typically because the role lacks " +
+                "pg_read_all_stats / pg_monitor (postgres hides another role's `state`). Autovacuum " +
+                "workers report NULL state too but are excluded here. Non-zero means every other " +
+                "bucket is under-counted -- do NOT read `active: 0` beside it as an idle database.",
             ),
           cluster_client_backends: z
             .string()
@@ -217,23 +225,43 @@ export const healthTools = [
             //
             // Visibility caveat: pg_stat_activity does NOT hide other users'
             // rows from an ordinary role. The row is still there -- existence,
-            // datname and session user are visible to everyone -- but `state`
-            // (along with query, wait_event, xact_start, ...) comes back NULL
-            // unless the caller owns the session or holds pg_read_all_stats /
-            // pg_monitor. So `total` and cluster_client_backends, which key off
-            // datname / backend_type, are COMPLETE for any role, while the
-            // state buckets below count only the caller's own sessions. Left
-            // unmarked that renders as a confident `active: 0` on a busy
-            // database, which reads as "nothing is running" rather than "you
-            // cannot see it": state_unavailable counts the NULL-state rows so
-            // the shortfall is visible. It is a visibility gap on a successful
+            // datname, backend_type and session user are visible to everyone --
+            // but `state` (along with query, wait_event, xact_start, ...) comes
+            // back NULL unless the caller owns the session or holds
+            // pg_read_all_stats / pg_monitor. So `total` and
+            // cluster_client_backends, which key off datname / backend_type,
+            // are COMPLETE for any role, while the state buckets below count
+            // only the caller's own sessions. Left unmarked that renders as a
+            // confident `active: 0` on a busy database, which reads as
+            // "nothing is running" rather than "you cannot see it":
+            // state_unavailable counts the NULL-state CLIENT rows so the
+            // shortfall is visible. It is a visibility gap on a successful
             // query, not a failure, so it cannot be surfaced via _warnings.
             //
-            // The buckets are meant to RECONCILE: every current-database row
-            // lands in exactly one of active / idle / idle_in_transaction /
+            // The buckets are meant to RECONCILE: every current-database CLIENT
+            // row lands in exactly one of active / idle / idle_in_transaction /
             // idle_in_transaction_aborted / other / state_unavailable, so those
             // six sum to `total`. Keep that invariant when editing -- it is the
             // only thing that makes a shortfall detectable.
+            //
+            // The scope is `backend_type = 'client backend'` on `total` AND on
+            // every bucket, not just on the background-type-sensitive ones. An
+            // autovacuum worker attached to this database carries
+            // datname = current_database() like a client session, and its
+            // `state` is NULL whenever pgstat has no state for it (between
+            // tables). Counting it in `total` while keeping it out of
+            // state_unavailable would break the sum-to-total invariant; and
+            // letting it into state_unavailable would make a non-zero value
+            // read as "your role cannot see other sessions" when it only meant
+            // "autovacuum is running on this database". So non-client
+            // backends are out of the snapshot entirely -- they also draw on
+            // their own process limits, not max_connections, which is why
+            // cluster_client_backends already excludes them.
+            //
+            // `state_unavailable` therefore means ONLY unreadable CLIENT
+            // sessions: `state IS NULL` on a client backend is what postgres
+            // reports for another role's session when the caller lacks
+            // pg_read_all_stats / pg_monitor.
             //
             // `other` is a NOT IN over the named buckets rather than one
             // counter per remaining documented state (starting, fastpath
@@ -245,15 +273,27 @@ export const healthTools = [
             // and it is diagnostically distinct: it holds locks and blocks
             // vacuum while doing no work and can never commit.
             `SELECT
-               count(*) FILTER (WHERE datname = current_database())::text AS total,
-               count(*) FILTER (WHERE datname = current_database() AND state = 'active')::text AS active,
-               count(*) FILTER (WHERE datname = current_database() AND state = 'idle')::text AS idle,
-               count(*) FILTER (WHERE datname = current_database() AND state = 'idle in transaction')::text AS idle_in_transaction,
-               count(*) FILTER (WHERE datname = current_database() AND state = 'idle in transaction (aborted)')::text AS idle_in_transaction_aborted,
                count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend')::text AS total,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
+                                  AND state = 'active')::text AS active,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
+                                  AND state = 'idle')::text AS idle,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
+                                  AND state = 'idle in transaction')::text AS idle_in_transaction,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
+                                  AND state = 'idle in transaction (aborted)')::text AS idle_in_transaction_aborted,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
                                   AND state IS NOT NULL
                                   AND state NOT IN ('active', 'idle', 'idle in transaction', 'idle in transaction (aborted)'))::text AS other,
-               count(*) FILTER (WHERE datname = current_database() AND state IS NULL)::text AS state_unavailable,
+               count(*) FILTER (WHERE datname = current_database()
+                                  AND backend_type = 'client backend'
+                                  AND state IS NULL)::text AS state_unavailable,
                count(*) FILTER (WHERE backend_type = 'client backend')::text AS cluster_client_backends,
                current_setting('max_connections')::int AS max_connections,
                current_setting('superuser_reserved_connections')::int AS superuser_reserved_connections,

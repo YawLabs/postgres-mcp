@@ -1516,6 +1516,90 @@ describe("pg_explain audit line when the hypothetical-index setup fails (stubbed
   });
 });
 
+// ─────────────────────────────────────────────────────────────────────────
+// `analyze: true` with ALLOW_WRITES=1 runs through runReadWriteRollback, which
+// is NOT read-only: api.ts passes readOnly: false so assertReadOnlyStatement is
+// never called for it. That was the one path that EXECUTES the explained
+// statement without the function guard, so `SELECT dblink_exec('x','y')` (or a
+// pg_terminate_backend, or a pg_ls_*) ran for real during EXPLAIN ANALYZE and
+// its side effect outlived the rollback. The handler now checks the caller's
+// inner `sql` with findBlockedFunction before any statement is composed.
+// ─────────────────────────────────────────────────────────────────────────
+describe("pg_explain refuses blocked functions on the analyze + ALLOW_WRITES path", () => {
+  const originalAllowWrites = process.env.ALLOW_WRITES;
+
+  /** Runs `fn` with ALLOW_WRITES set to `value` (or removed for undefined). */
+  async function withAllowWrites<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+    if (value === undefined) delete process.env.ALLOW_WRITES;
+    else process.env.ALLOW_WRITES = value;
+    try {
+      return await fn();
+    } finally {
+      if (originalAllowWrites === undefined) delete process.env.ALLOW_WRITES;
+      else process.env.ALLOW_WRITES = originalAllowWrites;
+    }
+  }
+
+  for (const [sql, fn] of [
+    ["SELECT dblink_exec('x', 'y')", "dblink_exec"],
+    ["SELECT pg_terminate_backend(1)", "pg_terminate_backend"],
+    ["SELECT set_config('role', 'postgres', false)", "set_config"],
+    ["SELECT pg_ls_waldir()", "pg_ls_waldir"],
+    ["SELECT ('/etc/passwd'::text).pg_read_file", "pg_read_file"],
+  ] as const) {
+    it(`refuses ${JSON.stringify(sql)} without touching a connection`, async () => {
+      await withAllowWrites("1", async () => {
+        await withStubbedServer(170_000, async (session) => {
+          const result = (await pgExplain.handler({ sql, analyze: true })) as { ok: boolean; error?: string };
+          assert.equal(result.ok, false);
+          assert.match(result.error ?? "", new RegExp(`Blocked: .*\`${fn}\``));
+          // Refused before composing the EXPLAIN, so nothing went to the pool
+          // or to a checked-out client: the function never ran.
+          assert.equal(session.connects, 0, `analyze path opened a connection: ${JSON.stringify(session.statements)}`);
+          assert.deepEqual(session.poolQueries, []);
+          assert.deepEqual(session.statements, []);
+        });
+      });
+    });
+  }
+
+  it("still runs an unblocked statement through the rollback path with analyze + ALLOW_WRITES", async () => {
+    // The negative half: a guard that refused every analyze call (or the wrong
+    // branch) would keep the cases above green while breaking the feature. The
+    // read-write transaction is what proves the analyze+ALLOW_WRITES branch is
+    // the one that ran.
+    await withAllowWrites("1", async () => {
+      await withStubbedServer(170_000, async (session) => {
+        const result = (await pgExplain.handler({ sql: "SELECT 1", analyze: true })) as { ok: boolean; error?: string };
+        assert.equal(result.ok, true, result.error);
+        assert.equal(session.connects, 1);
+        assert.ok(
+          session.statements.some((s) => s.sql === "BEGIN"),
+          `expected the read-write BEGIN, got: ${JSON.stringify(session.statements.map((s) => s.sql))}`,
+        );
+        assert.equal(session.explainSql(), "EXPLAIN (ANALYZE, BUFFERS) SELECT 1");
+      });
+    });
+  });
+
+  it("leaves the read-only analyze path to api's guard when ALLOW_WRITES is off", async () => {
+    // Without ALLOW_WRITES the call takes runReadOnly, which refuses inside its
+    // own audited span (tested in security.test.ts). This pins that the handler
+    // does not add a second refusal path there.
+    await withAllowWrites(undefined, async () => {
+      await withStubbedServer(170_000, async (session) => {
+        const result = (await pgExplain.handler({
+          sql: "SELECT dblink_exec('x', 'y')",
+          analyze: true,
+        })) as { ok: boolean; error?: string };
+        assert.equal(result.ok, false);
+        assert.match(result.error ?? "", /Blocked in read-only mode/);
+        assert.equal(session.connects, 0);
+      });
+    });
+  });
+});
+
 // GENERIC_PLAN leaves `$n` unbound, which the extended protocol refuses at BIND
 // (08P01, measured on PostgreSQL 19: "bind message supplies 0 parameters, but
 // prepared statement "" requires 1"). The handler has to plan it on the simple

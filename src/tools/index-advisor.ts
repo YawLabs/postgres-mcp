@@ -10,7 +10,8 @@ import {
   UNBOUND_PLACEHOLDER_PROOF,
   withSharedClient,
 } from "../api.js";
-import { assertReadOnlyStatement, GuardError } from "../sql-guard.js";
+import { auditRefusal } from "../audit.js";
+import { assertReadOnlyStatement, BLOCKED_CODE, GuardError } from "../sql-guard.js";
 import { warningsField } from "./output.js";
 import { identSchema } from "./params.js";
 import { compareVersions, statementsRelation } from "./stats.js";
@@ -1352,12 +1353,19 @@ export const indexAdvisorTools = [
       // pg_stat_statements workload below): returns the refusal to hand back,
       // or null when every statement passed the guard. A non-GuardError
       // escapes -- a bug in the guard itself, not a blocked statement.
-      const refuseBlocked = (sqls: string[]): { ok: false; error: string } | null => {
+      // `audit` is passed by the caller-supplied refusal only: that one ends
+      // the call with no runner ever reached, so api.ts writes nothing and the
+      // refusal leaves no line without it. The pg_stat_statements pass is a
+      // per-row skip (`audit` false) inside a call that goes on to run and is
+      // logged as it always was -- and a blocked row was not the caller's
+      // statement to refuse.
+      const refuseBlocked = (sqls: string[], audit: boolean): { ok: false; error: string } | null => {
         for (const sql of sqls) {
           try {
             assertReadOnlyStatement(sql);
           } catch (err) {
             if (err instanceof GuardError) {
+              if (audit) auditRefusal(sql, 0, BLOCKED_CODE);
               return { ok: false, error: `pg_index_advisor only plans read-only statements: ${err.message}` };
             }
             throw err;
@@ -1372,7 +1380,7 @@ export const indexAdvisorTools = [
       // run during planning. Refused BEFORE anything touches a connection, so
       // the refusal is the answer even on a server with no DATABASE_URL yet.
       if (providedStatements) {
-        const refusal = refuseBlocked(providedStatements);
+        const refusal = refuseBlocked(providedStatements, true);
         if (refusal) return refusal;
       }
 
@@ -1490,7 +1498,7 @@ export const indexAdvisorTools = [
       const statRows: WorkloadStatement[] = fromPgStat ? workload : [];
       const keptWorkload: WorkloadStatement[] = [];
       for (const s of statRows) {
-        const refusal = refuseBlocked([s.sql]);
+        const refusal = refuseBlocked([s.sql], false);
         if (refusal) {
           warnings.push(
             `skipped a workload statement that would leave the read-only path (${refusal.error}): ` +
@@ -1575,6 +1583,32 @@ export const indexAdvisorTools = [
           const outer = await run(`SAVEPOINT ${ADVISOR_TEARDOWN_SAVEPOINT}`);
           if (!outer.ok) return { ok: false, error: outer.error };
           teardownSavepointTaken = true;
+
+          // The statement guard that approved the workload assumes
+          // standard_conforming_strings=on (sql-guard.ts); with it off a backslash
+          // in a string literal parses differently on the server than in the
+          // scanner, so a statement it approved can mean something else. The
+          // advisor drives its own transaction and never rides api.ts's
+          // StatementGuard, so the setting is checked here -- inside the try so
+          // the teardown below rolls the open transaction back.
+          if (workload.some((s) => s.sql.includes("\\"))) {
+            const scs = await run(
+              "SELECT current_setting('standard_conforming_strings') AS standard_conforming_strings",
+            );
+            const value = scs.ok
+              ? (scs.data?.[0] as { standard_conforming_strings?: string } | undefined)?.standard_conforming_strings
+              : undefined;
+            if (value !== undefined && value !== "on") {
+              return {
+                ok: false,
+                error:
+                  `Refused: this session has standard_conforming_strings="${value}", and the read-only statement ` +
+                  "checks assume it is on, so a backslash in a string literal could hide a blocked statement. " +
+                  "Fix it on the role or database (`ALTER ROLE <role> SET standard_conforming_strings = on`) " +
+                  "or remove it from DATABASE_URL (`options=-c standard_conforming_strings=off`).",
+              };
+            }
+          }
 
           // A pooled connection can carry hypothetical indexes from an earlier
           // call whose teardown failed (a killed backend never runs it at all).

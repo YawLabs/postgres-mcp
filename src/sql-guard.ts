@@ -84,8 +84,8 @@ const BLOCKED_KEYWORDS: ReadonlySet<string> = new Set([
  * string where neither check here can see it. Matched only as a call, so a
  * column or table with one of these names still works -- unless it is written
  * after a dot, because `(arg).fn` is a call too (see findBlockedFunction).
- * `dblink*` and `pg_stat_reset*` are handled separately because those families
- * are open-ended.
+ * `dblink*`, `pg_stat_reset*` and `pg_ls_*` are handled separately because
+ * those families are open-ended.
  */
 const BLOCKED_FUNCTIONS: ReadonlySet<string> = new Set([
   // Changes role or timeouts without the SET keyword.
@@ -93,10 +93,20 @@ const BLOCKED_FUNCTIONS: ReadonlySet<string> = new Set([
   // The capability pg_kill keeps behind ALLOW_WRITES.
   "pg_cancel_backend",
   "pg_terminate_backend",
-  // Server files and configuration.
+  // Server files and configuration. The pg_ls_* directory listing family is
+  // listed by name where it exists today and covered by the prefix rule in
+  // isBlockedFunction for whatever a later PostgreSQL adds (pg_ls_summariesdir
+  // in 17, for one).
   "lo_export",
   "lo_import",
+  "pg_ls_archive_statusdir",
   "pg_ls_dir",
+  "pg_ls_logdir",
+  "pg_ls_logicalmapdir",
+  "pg_ls_logicalsnapdir",
+  "pg_ls_replslotdir",
+  "pg_ls_tmpdir",
+  "pg_ls_waldir",
   "pg_read_binary_file",
   "pg_read_file",
   "pg_reload_conf",
@@ -151,7 +161,14 @@ const BLOCKED_FUNCTIONS: ReadonlySet<string> = new Set([
 
 function isBlockedFunction(name: string): boolean {
   return (
-    BLOCKED_FUNCTIONS.has(name) || name === "dblink" || name.startsWith("dblink_") || name.startsWith("pg_stat_reset")
+    BLOCKED_FUNCTIONS.has(name) ||
+    name === "dblink" ||
+    name.startsWith("dblink_") ||
+    name.startsWith("pg_stat_reset") ||
+    // The server's own directory-listing family (pg_ls_dir, pg_ls_waldir,
+    // pg_ls_logdir, ...): open-ended, so a future member is refused without an
+    // edit here. `my_pg_ls_dir_col` does not match -- the prefix is anchored.
+    name.startsWith("pg_ls_")
   );
 }
 

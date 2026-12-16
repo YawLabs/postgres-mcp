@@ -5,10 +5,21 @@
  *   - DATABASE_URL                         - postgres connection string (required)
  *   - ALLOW_WRITES                         - set to "1" or "true" (any case) to allow DML/DDL (default:
  *                                            read-only). Anything else stays read-only.
- *   - POSTGRES_STATEMENT_TIMEOUT_MS        - per-statement timeout (default: 30000)
+ *   - POSTGRES_STATEMENT_TIMEOUT_MS        - per-statement timeout in ms, an integer from 1
+ *                                            to 2147483647 (default: 30000). Passed to pg as a
+ *                                            startup GUC; a fractional or out-of-range value
+ *                                            is rejected on stderr and the default is used.
  *   - POSTGRES_CONNECTION_TIMEOUT_MS       - TCP connect timeout (default: 10000). Without
  *                                            this, a dead host hangs until the OS gives up
  *                                            (~2 minutes on most platforms).
+ *   - POSTGRES_LOCK_TIMEOUT_MS             - optional startup GUC lock_timeout in ms, an
+ *                                            integer from 0 to 2147483647. Unset leaves the
+ *                                            server default; 0 disables the timeout.
+ *   - POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS
+ *                                          - optional startup GUC
+ *                                            idle_in_transaction_session_timeout in ms, an
+ *                                            integer from 0 to 2147483647. Unset leaves the
+ *                                            server default; 0 disables the timeout.
  *   - POSTGRES_MAX_ROWS                    - max rows returned by pg_query (default: 1000)
  *   - POSTGRES_MAX_RESULT_BYTES            - cap on bytes received for one user statement's result
  *                                            (default: 16 MiB). Over it the call fails and the
@@ -22,6 +33,12 @@
  *   - POSTGRES_SSL_REJECT_UNAUTHORIZED     - "false" to disable TLS cert verification (for managed
  *                                            databases using private-CA certs: Supabase, Neon,
  *                                            RDS with a custom CA). Connection is still encrypted.
+ *                                            When recognized ("0"/"false"/"1"/"true") it takes
+ *                                            precedence over any `sslmode` or `ssl` query
+ *                                            parameter in DATABASE_URL: those parameters are
+ *                                            stripped from the URL passed to pg and the
+ *                                            override is warned about once on stderr. Unset or
+ *                                            unrecognized leaves DATABASE_URL untouched.
  *   - POSTGRES_APPLICATION_NAME            - value reported in pg_stat_activity.application_name
  *                                            (default: "postgres-mcp"). An `application_name` in
  *                                            DATABASE_URL wins over this: pg's ConnectionParameters
@@ -55,9 +72,10 @@
  *   this contains a privileged role: the DATABASE_URL role is the real boundary.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
 import { auditQuery } from "./audit.js";
-import { assertReadOnlyStatement, GuardError } from "./sql-guard.js";
+import { assertReadOnlyStatement, BLOCKED_CODE, GuardError } from "./sql-guard.js";
 
 // The audit sink is NOT opened here. index.ts calls initAudit() on its
 // server-start path, after the `version` / usage subcommands have exited:
@@ -106,7 +124,9 @@ function warnLimitOnce(name: string, raw: string, problem: string, used: string)
  * valid). Any set value outside that -- empty, `30s`, `10k`, 0, a negative --
  * keeps the default as before, and now says so on stderr like positiveIntEnv.
  * 0 in particular does NOT mean "no timeout" here, as it would to PostgreSQL;
- * it means the default.
+ * it means the default. Still used for the connection timeout; the settings
+ * that become PostgreSQL startup GUCs use the integer parsers below, because
+ * pg floors/truncates or rejects a non-integer GUC.
  */
 function positiveNumberEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -131,8 +151,62 @@ function positiveCountEnv(name: string, fallback: number): number {
   return fallback;
 }
 
+/**
+ * An integer from the environment within [min, max]. None of the coercions the
+ * other parsers do are safe for a startup GUC: pg sends it through `parseInt`,
+ * so `0.5` becomes 0 (for statement_timeout: no timeout at all) and a value
+ * above PostgreSQL's GUC maximum makes every connect fail. A fractional value
+ * is therefore REJECTED, not floored, and anything outside the range keeps the
+ * default and says so once on stderr.
+ */
+function intInRangeEnv(name: string, min: number, max: number, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const parsed = Number(raw);
+  if (raw.trim() !== "" && Number.isInteger(parsed) && parsed >= min && parsed <= max) return parsed;
+  warnLimitOnce(name, raw, `is not an integer from ${min} to ${max}`, `the default of ${fallback}`);
+  return fallback;
+}
+
+/**
+ * `statement_timeout` is sent in the startup packet, so pg passes it as a
+ * startup GUC. PostgreSQL accepts only an integer up to 2^31-1 ms there:
+ * `3000000000` makes every connect fail with `invalid value for parameter
+ * "statement_timeout"`, and pg's `parseInt` turns `0.5` into 0, which means no
+ * timeout at all. A fractional or out-of-range value keeps the default and
+ * warns on stderr.
+ */
 export function getStatementTimeoutMs(): number {
-  return positiveNumberEnv("POSTGRES_STATEMENT_TIMEOUT_MS", 30_000);
+  return intInRangeEnv("POSTGRES_STATEMENT_TIMEOUT_MS", 1, MAX_LIMIT_VALUE, 30_000);
+}
+
+/**
+ * Optional startup GUC `lock_timeout`, in ms: an integer from 0 (disabled) to
+ * 2^31-1. Returns undefined when the variable is unset so the server's own
+ * default stands; a set-but-unusable value also leaves the server default, with
+ * a warning, rather than silently dropping the operator's request.
+ */
+export function getLockTimeoutMs(): number | undefined {
+  return optionalGucTimeoutEnv("POSTGRES_LOCK_TIMEOUT_MS");
+}
+
+/** Optional startup GUC `idle_in_transaction_session_timeout`, same rules. */
+export function getIdleInTransactionTimeoutMs(): number | undefined {
+  return optionalGucTimeoutEnv("POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS");
+}
+
+function optionalGucTimeoutEnv(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (raw.trim() !== "" && Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_LIMIT_VALUE) return parsed;
+  warnLimitOnce(
+    name,
+    raw,
+    `is not an integer from 0 to ${MAX_LIMIT_VALUE}`,
+    "the server default (leave the variable unset to keep it)",
+  );
+  return undefined;
 }
 
 /**
@@ -195,10 +269,10 @@ export function getMaxResultBytes(): number {
  * the server's own, gentler timeout normally fires first; this one is for a
  * statement that outlives it, such as a function catching `query_canceled`.
  *
- * The derived default is clamped like the env value: the statement timeout has
- * no upper bound of its own, and one within 5 s of 2^31-1 (PostgreSQL's own
- * maximum is a natural "unlimited") would otherwise hand setTimeout a delay it
- * coerces to 1 ms.
+ * The derived default is clamped like the env value: the statement timeout is
+ * itself capped at 2^31-1 (its GUC maximum, a natural "unlimited"), and adding
+ * the 5 s cushion to that would otherwise hand setTimeout a delay it coerces to
+ * 1 ms.
  */
 export function getQueryDeadlineMs(): number {
   return positiveIntEnv("POSTGRES_QUERY_DEADLINE_MS", Math.min(getStatementTimeoutMs() + 5_000, MAX_LIMIT_VALUE));
@@ -404,6 +478,40 @@ async function probeServerVersion(client: VersionProbeRunner | undefined): Promi
   }
 }
 
+/** One stderr line when the env var overrode a DSN sslmode/ssl parameter. */
+let sslOverrideWarned = false;
+
+/**
+ * Query parameter names that set SSL behavior (see pg-connection-string). Any
+ * of them makes `parse(connectionString)` emit an `ssl` key (or `ssl: false`),
+ * which pg's ConnectionParameters `Object.assign`s over the explicit config, so
+ * the env override only wins when every one of them is stripped -- not just
+ * `sslmode`/`ssl`.
+ */
+const SSL_DSN_PARAMS = [
+  "sslmode",
+  "ssl",
+  "sslrootcert",
+  "sslcert",
+  "sslkey",
+  "sslnegotiation",
+  "uselibpqcompat",
+] as const;
+
+function warnSslOverrideOnce(): void {
+  if (sslOverrideWarned) return;
+  sslOverrideWarned = true;
+  console.error(
+    "[postgres-mcp] POSTGRES_SSL_REJECT_UNAUTHORIZED overrides the ssl parameters in DATABASE_URL " +
+      `(${SSL_DSN_PARAMS.join(", ")}); those parameters were ignored. Remove one or the other to silence this warning.`,
+  );
+}
+
+/**
+ * `POSTGRES_SSL_REJECT_UNAUTHORIZED` when it is set to a recognized value, else
+ * undefined (an unrecognized value warns and defers to the driver / DSN, same
+ * as leaving it unset).
+ */
 export function getSslConfig(): { rejectUnauthorized: boolean } | undefined {
   const raw = process.env.POSTGRES_SSL_REJECT_UNAUTHORIZED;
   if (raw === undefined) return undefined;
@@ -422,20 +530,90 @@ export function getSslConfig(): { rejectUnauthorized: boolean } | undefined {
   return undefined;
 }
 
-/** Connection settings shared by the pool and the out-of-band terminate connection. */
-function connectionConfig(): pg.ClientConfig {
+/**
+ * Remove the SSL query parameters from a postgres connection string, so an
+ * explicit `POSTGRES_SSL_REJECT_UNAUTHORIZED` can win: pg's ConnectionParameters
+ * does `Object.assign({}, config, parse(connectionString))`, so without this the
+ * DSN's parsed `ssl` object silently overrides the explicit `ssl` config key.
+ * Everything else in the URL is left as it was. Parsing is looser than `new
+ * URL()`: pg accepts hostless forms like `postgres://u@/db` (which `new URL()`
+ * rejects), so a fixed base is substituted first the way pg-connection-string
+ * does. A string that cannot be parsed at all is returned unchanged.
+ */
+export function stripSslDsnParams(connectionString: string): { connectionString: string; removed: string[] } {
+  let url: URL;
+  let dummyHost = false;
+  try {
+    url = new URL(connectionString);
+  } catch {
+    try {
+      // A hostless DSN (`postgres://u@/db`) is rejected by `new URL()`, so the
+      // same placeholder pg-connection-string uses is substituted to parse it.
+      // It MUST be undone below: leaving `___DUMMY___` in the returned string
+      // would make pg dial that host instead of the default socket.
+      url = new URL(connectionString.replace("@/", "@___DUMMY___/"), "postgres://base");
+      dummyHost = true;
+    } catch {
+      return { connectionString, removed: [] };
+    }
+  }
+  const removed: string[] = [];
+  for (const name of SSL_DSN_PARAMS) {
+    if (url.searchParams.has(name)) {
+      url.searchParams.delete(name);
+      removed.push(name);
+    }
+  }
+  if (removed.length === 0) return { connectionString, removed };
+  // `new URL()` re-encodes and normalizes; only the removed params change,
+  // which is what pg-connection-string reads back.
+  let stripped = url.toString();
+  if (dummyHost) stripped = stripped.replace("___DUMMY___", "");
+  return { connectionString: stripped, removed };
+}
+
+/**
+ * Connection settings shared by the pool and the out-of-band terminate
+ * connection. Exported for unit tests; the pool is the only production caller
+ * of the pool-level settings.
+ */
+export function connectionConfig(): pg.ClientConfig {
   const ssl = getSslConfig();
-  return {
-    connectionString: getDatabaseUrl(),
+  let connectionString = getDatabaseUrl();
+  if (ssl) {
+    const parsed = stripSslDsnParams(connectionString);
+    if (parsed.removed.length > 0) {
+      connectionString = parsed.connectionString;
+      warnSslOverrideOnce();
+    }
+  }
+  const lockTimeout = getLockTimeoutMs();
+  const idleInTransactionTimeout = getIdleInTransactionTimeoutMs();
+  // The two optional GUCs are passed as STRINGS, which @types/pg does not
+  // declare (it types them `number`, and the cast below bridges that): pg's
+  // ConnectionParameters.val() treats a numeric 0 as falsy and falls back to
+  // undefined, and getStartupConf() only emits truthy values -- so
+  // `POSTGRES_LOCK_TIMEOUT_MS=0` (documented as "disabled") would silently leave
+  // a server-side non-zero default in force. `"0"` is truthy and pg sends
+  // `lock_timeout=0`.
+  const config = {
+    connectionString,
     // Identify this server in pg_stat_activity. Without it, agent traffic is
     // anonymous to whoever is watching the database -- while pg_health itself
     // reports application_name for every OTHER session. See getApplicationName
     // for why a DSN-supplied application_name still wins.
     application_name: getApplicationName(),
     statement_timeout: getStatementTimeoutMs(),
+    // Optional startup GUCs, only sent when set so the server default holds
+    // otherwise.
+    ...(lockTimeout !== undefined ? { lock_timeout: String(lockTimeout) } : {}),
+    ...(idleInTransactionTimeout !== undefined
+      ? { idle_in_transaction_session_timeout: String(idleInTransactionTimeout) }
+      : {}),
     connectionTimeoutMillis: getConnectionTimeoutMs(),
     ...(ssl ? { ssl } : {}),
   };
+  return config as pg.ClientConfig;
 }
 
 /**
@@ -443,6 +621,7 @@ function connectionConfig(): pg.ClientConfig {
  *
  * Env-var snapshot semantics: every option below is read ONCE, when the pool
  * is constructed. Changing `DATABASE_URL`, `POSTGRES_STATEMENT_TIMEOUT_MS`,
+ * `POSTGRES_LOCK_TIMEOUT_MS`, `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`,
  * `POSTGRES_CONNECTION_TIMEOUT_MS`, `POSTGRES_POOL_MAX`, or
  * `POSTGRES_SSL_REJECT_UNAUTHORIZED` after the first tool call has no effect
  * until `shutdown()` runs and a subsequent call rebuilds the pool.
@@ -602,6 +781,27 @@ const NO_TRANSACTION_BLOCK_HINT =
   "so it cannot run this one. Run it outside this server (psql, a migration tool).";
 
 /**
+ * Postgres `detail` strings that quote row values: unique/exclusion violations
+ * (`Key (email)=(a@b.com) already exists.`) and check-constraint failures
+ * (`Failing row contains (1, secret, ...)`). Those are the same values the
+ * audit log keeps out, so formatPgError drops them rather than echo them into
+ * a tool response.
+ *
+ * Suppressed BY SQLSTATE (integrity-constraint class 23) as well as by the
+ * English text shapes: postgres translates its messages under a non-English
+ * `lc_messages`, and a PL/pgSQL `RAISE ... USING DETAIL` can quote row values
+ * with no recognizable prefix -- the state still says the detail came from a
+ * constraint failure. `23` covers 23502 not-null, 23503 foreign key, 23505
+ * unique, 23514 check, 23P01 exclusion.
+ */
+const ROW_VALUE_DETAIL = /^Key \(|Failing row contains/;
+
+function detailQuotesRowValues(detail: string, code: string | undefined): boolean {
+  if (ROW_VALUE_DETAIL.test(detail)) return true;
+  return code?.startsWith("23") === true;
+}
+
+/**
  * Whether a 25006 (read-only) failure is for a statement that also refuses a
  * transaction block, so ALLOW_WRITES=1 would only trade it for a 25001.
  * PostgreSQL checks read-only first for these (measured on PG18 under BEGIN
@@ -645,7 +845,13 @@ export function formatPgError(err: unknown, sql?: string, readOnlyTransaction = 
   const errObj = err as Error & { code?: string; detail?: string; hint?: string };
   const parts: string[] = [errorMessage(err)];
   if (errObj.code) parts.push(`(code: ${errObj.code})`);
-  if (errObj.detail) parts.push(`detail: ${errObj.detail}`);
+  // Postgres detail strings quote row values (`Key (email)=(a@b.com) already
+  // exists.`, `Failing row contains (...)`), which the audit log deliberately
+  // keeps out (see audit.ts). A unique-violation or check-constraint detail is
+  // exactly that leak, so suppress the detail when it has those shapes (or
+  // carries a constraint-failure SQLSTATE, whatever the server's locale); keep
+  // detail and hint for errors that do not echo row data.
+  if (errObj.detail && !detailQuotesRowValues(errObj.detail, errObj.code)) parts.push(`detail: ${errObj.detail}`);
   if (errObj.hint) parts.push(`hint: ${errObj.hint}`);
 
   // SQLSTATE 25001: the statement refuses to run inside a transaction block
@@ -1184,12 +1390,31 @@ async function resetSession(client: pg.PoolClient): Promise<Error | undefined> {
 
 const RESULT_TOO_LARGE_CODE = "PGMCP_RESULT_TOO_LARGE";
 const DEADLINE_CODE = "PGMCP_DEADLINE";
+const CANCELLED_CODE = "PGMCP_CANCELLED";
 
 /** Upper bound on each step of the out-of-band terminate. */
 const TERMINATE_TIMEOUT_MS = 5_000;
 
 /** The guard gave up on this statement and the connection is gone. */
-class StatementAbortError extends GuardError {}
+class StatementAbortError extends GuardError {
+  /**
+   * True when the request was already cancelled before anything was sent for
+   * this call. The checkout was never touched (or BEGIN was never sent), so it
+   * is released back to the pool without a discard reason instead of being
+   * destroyed.
+   */
+  neverSent = false;
+}
+
+/** The pre-send refusal for a request the client cancelled before it ran. */
+function preSendCancelError(): StatementAbortError {
+  const err = new StatementAbortError(
+    "Request was cancelled by the client before the statement was sent.",
+    CANCELLED_CODE,
+  );
+  err.neverSent = true;
+  return err;
+}
 
 /**
  * End a backend from a separate connection. Not from the pool: when a deadline
@@ -1235,6 +1460,82 @@ async function terminateBackend(pid: number, stillWanted: () => boolean = () => 
   }
 }
 
+/**
+ * Request cancellation: the MCP request's AbortSignal reaches a tool handler as
+ * `ctx.mcpReq.signal`. mcp-wrapper.ts establishes it in this AsyncLocalStorage
+ * for the duration of the handler call, and the guards below read it via
+ * {@link currentRequestSignal}. Undefined outside a wrapped MCP tool call
+ * (direct handler tests, internal callers), which means cancellation is inert.
+ */
+const requestSignalContext = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/** Run `fn` with `signal` as the current request's AbortSignal (if any). */
+export function runWithRequestSignal<T>(signal: AbortSignal | undefined, fn: () => T): T {
+  if (signal === undefined) return fn();
+  return requestSignalContext.run(signal, fn);
+}
+
+/** The AbortSignal of the MCP request currently being handled, if any. */
+export function currentRequestSignal(): AbortSignal | undefined {
+  return requestSignalContext.getStore();
+}
+
+/**
+ * Cancel a backend from a separate connection with `pg_cancel_backend($1)`
+ * instead of terminating it: the statement in flight stops with SQLSTATE 57014
+ * ("canceling statement due to user request") and the session itself survives.
+ * Used for MCP request cancellation, where the client gave up but nothing is
+ * wrong with the connection. Same out-of-band connection as terminateBackend
+ * (not from the pool).
+ */
+async function cancelBackend(pid: number, stillWanted: () => boolean = () => true): Promise<boolean> {
+  const sql = "SELECT pg_cancel_backend($1) AS cancelled";
+  let client: pg.Client | undefined;
+  try {
+    client = new pg.Client({
+      ...connectionConfig(),
+      connectionTimeoutMillis: Math.min(getConnectionTimeoutMs(), TERMINATE_TIMEOUT_MS),
+      query_timeout: TERMINATE_TIMEOUT_MS,
+    });
+    client.on("error", () => {});
+    const connected = client;
+    await connected.connect();
+    if (!stillWanted()) return false;
+    const res = await auditQuery(
+      { source: "internal", sql, paramCount: 1 },
+      () => connected.query<{ cancelled: boolean }>(sql, [pid]),
+      (r) => r.rowCount ?? r.rows.length,
+    );
+    return res.rows[0]?.cancelled === true;
+  } catch (err) {
+    console.error(`[postgres-mcp] could not cancel backend ${pid}: ${errorMessage(err)}`);
+    return false;
+  } finally {
+    client?.end().catch(() => {});
+  }
+}
+
+/**
+ * Backend pid plus the session's `standard_conforming_strings`, in ONE round
+ * trip (both are session-level and stable inside the transaction). See
+ * {@link StatementGuard.identifyBackend}.
+ */
+const BACKEND_SESSION_SQL =
+  "SELECT pg_backend_pid() AS pid, current_setting('standard_conforming_strings') AS standard_conforming_strings";
+
+/**
+ * Whether the read-only statement scanner has to agree with the server parser
+ * about this text. sql-guard.ts reads string literals assuming
+ * `standard_conforming_strings=on`; with it off a backslash escapes the next
+ * character instead of standing for itself. Every other quoting form (`E'...'`,
+ * dollar quotes, `U&"..."` identifiers) behaves the same under both settings,
+ * so a statement with no backslash in it is parsed identically either way; this
+ * is the exact condition under which the session setting must be checked.
+ */
+function needsStringSettingCheck(sql: string): boolean {
+  return sql.includes("\\");
+}
+
 /** The socket under a pg client; absent on test doubles. */
 interface ClientSocket {
   on(event: "data", fn: (chunk: Buffer) => void): unknown;
@@ -1252,8 +1553,11 @@ interface ClientSocket {
  *     in memory before anything above it sees the row: only the raw stream can
  *     stop a result that is still arriving, on the cursor path and the direct
  *     one alike.
+ *   - the MCP request's AbortSignal (see {@link currentRequestSignal}), which
+ *     reuses the deadline's abort shape but cancels the backend with
+ *     `pg_cancel_backend` so only the statement stops, not the session.
  *
- * Either one ends with the socket destroyed, which also rolls the transaction
+ * Each one ends with the socket destroyed, which also rolls the transaction
  * back server-side.
  */
 class StatementGuard {
@@ -1265,10 +1569,13 @@ class StatementGuard {
   private deadlineFired = false;
   private readonly timer: ReturnType<typeof setTimeout>;
   private dataListener: ((chunk: Buffer) => void) | undefined;
+  private cancelListener: (() => void) | undefined;
+  private cancelSignal: AbortSignal | undefined;
   /**
-   * Resolves once the deadline path has finished reporting what happened to
-   * its backend. Always resolved for aborts that need no out-of-band report
-   * (byte limit, or no deadline fired), so awaiting it is a no-op there.
+   * Resolves once an out-of-band report (deadline or cancellation) has
+   * finished saying what happened to the backend. Always resolved for aborts
+   * that need no such report (byte limit, or no deadline/cancel fired), so
+   * awaiting it is a no-op there.
    */
   private outcomeDone: Promise<void> = Promise.resolve();
   private finishOutcome: () => void = () => {};
@@ -1276,6 +1583,7 @@ class StatementGuard {
   constructor(
     private readonly checkout: Checkout,
     private readonly deadlineMs: number,
+    signal: AbortSignal | undefined = currentRequestSignal(),
   ) {
     this.aborted = new Promise<never>((_, reject) => {
       this.rejectAborted = reject;
@@ -1287,17 +1595,55 @@ class StatementGuard {
     // via process.exit right after shutdown() -- so a pending timer cannot keep
     // the process alive.
     this.timer = setTimeout(() => void this.onDeadline(), deadlineMs);
+    // Removed in stop(), which runGuarded calls in its finally, so a completed
+    // request leaves no listener on the client's signal.
+    if (signal !== undefined) {
+      this.cancelSignal = signal;
+      this.cancelListener = () => void this.onCancel();
+      signal.addEventListener("abort", this.cancelListener, { once: true });
+    }
   }
 
   private socket(): ClientSocket | undefined {
     return (this.checkout.client as unknown as { connection?: { stream?: ClientSocket } }).connection?.stream;
   }
 
-  /** Must run inside the transaction, where a pooler keeps the backend pinned. */
-  async identifyBackend(): Promise<void> {
-    const res = await this.checkout.client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
-    const pid = Number(res?.rows?.[0]?.pid);
+  /**
+   * Must run inside the transaction, where a pooler keeps the backend pinned.
+   *
+   * With `checkStrings` (any user-SQL path when the statement contains a
+   * backslash -- the only case where the setting can change how postgres parses
+   * it, see {@link needsStringSettingCheck}), the same round trip also reads
+   * `current_setting('standard_conforming_strings')`, and a session that is
+   * not `on` is REFUSED here: sql-guard.ts assumes `on`, so with it off a
+   * backslash in a string literal parses differently on the server than in the
+   * scanner. Without `checkStrings` the pid-only query is sent unchanged, so
+   * existing statement-sequence assertions and stubs are unaffected. A stub
+   * that answers without the column is read as "on": only an explicit value
+   * other than the server's `on` refuses.
+   */
+  async identifyBackend(checkStrings = false): Promise<void> {
+    if (!checkStrings) {
+      const res = await this.checkout.client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      const pid = Number(res?.rows?.[0]?.pid);
+      this.backendPid = Number.isInteger(pid) && pid > 0 ? pid : undefined;
+      return;
+    }
+    const res = await this.checkout.client.query<{ pid: number; standard_conforming_strings?: string }>(
+      BACKEND_SESSION_SQL,
+    );
+    const row = res?.rows?.[0];
+    const pid = Number(row?.pid);
     this.backendPid = Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    if (row?.standard_conforming_strings !== undefined && row.standard_conforming_strings !== "on") {
+      throw new GuardError(
+        `Refused: this session has standard_conforming_strings="${row.standard_conforming_strings}", and the ` +
+          "read-only statement checks assume it is on, so a backslash in a string literal could hide a blocked " +
+          "statement. Fix it on the role or database (`ALTER ROLE <role> SET standard_conforming_strings = on`) " +
+          "or remove it from DATABASE_URL (`options=-c standard_conforming_strings=off`).",
+        BLOCKED_CODE,
+      );
+    }
   }
 
   limitResultBytes(maxBytes: number): void {
@@ -1365,10 +1711,44 @@ class StatementGuard {
     }
   }
 
-  private abort(err: StatementAbortError, reject = true): void {
+  /**
+   * The client cancelled its MCP request while the statement was running.
+   * Same shape as onDeadline -- close the socket first so the driver stops
+   * buffering, report the backend's fate out of band, hold the checkout until
+   * that report is done -- but the backend is CANCELLED rather than
+   * terminated: a client giving up is not a reason to end a session. Cleanup
+   * treats it like any other StatementAbortError (connection discarded, audit
+   * line ok:false with PGMCP_CANCELLED).
+   */
+  private async onCancel(): Promise<void> {
+    if (this.stopped || this.abortError) return;
+    this.outcomeDone = new Promise<void>((resolve) => {
+      this.finishOutcome = resolve;
+    });
+    const cancelError = new StatementAbortError(
+      "Request was cancelled by the client, and the connection was closed.",
+      CANCELLED_CODE,
+    );
+    this.abort(cancelError, false, "cancelled a statement for the client");
+    const pid = this.backendPid;
+    try {
+      const cancelled = pid !== undefined && (await cancelBackend(pid, () => !this.stopped));
+      const outcome = cancelled
+        ? `backend ${pid} was cancelled`
+        : pid === undefined
+          ? "its backend could not be identified and may keep running until the server stops it"
+          : `backend ${pid} could NOT be cancelled and may keep running until the server stops it`;
+      cancelError.message = `Request was cancelled by the client: ${outcome}, and the connection was closed.`;
+    } finally {
+      if (!this.stopped) this.rejectAborted(cancelError);
+      this.finishOutcome();
+    }
+  }
+
+  private abort(err: StatementAbortError, reject = true, action = "stopped a statement over its limit"): void {
     if (this.stopped || this.abortError) return;
     this.abortError = err;
-    this.checkout.expectClose("stopped a statement over its limit");
+    this.checkout.expectClose(action);
     this.socket()?.destroy();
     if (reject) this.rejectAborted(err);
   }
@@ -1383,6 +1763,12 @@ class StatementGuard {
     clearTimeout(this.timer);
     if (this.dataListener) this.socket()?.removeListener("data", this.dataListener);
     this.dataListener = undefined;
+    // removeEventListener, not the signal's removeListener: AbortSignal is an
+    // EventTarget and only guarantees the standard method.
+    if (this.cancelListener !== undefined) {
+      this.cancelSignal?.removeEventListener("abort", this.cancelListener);
+      this.cancelListener = undefined;
+    }
   }
 }
 
@@ -1392,7 +1778,14 @@ class StatementGuard {
  * place of the connection error that the abort itself causes.
  */
 async function runGuarded<T>(checkout: Checkout, body: (guard: StatementGuard) => Promise<T>): Promise<T> {
-  const guard = new StatementGuard(checkout, getQueryDeadlineMs());
+  const signal = currentRequestSignal();
+  // Already cancelled before anything was sent: refuse here rather than
+  // opening the transaction and racing the cancel wipeout. Marked neverSent so
+  // the caller releases the untouched checkout instead of discarding it.
+  if (signal?.aborted === true) {
+    throw preSendCancelError();
+  }
+  const guard = new StatementGuard(checkout, getQueryDeadlineMs(), signal);
   const work = body(guard);
   // After an abort nobody is left to observe the rejection this will produce.
   work.catch(() => {});
@@ -1521,6 +1914,13 @@ async function finishTransaction(
  * needs no transaction, and running it before the ROLLBACK would hold the
  * user statement's locks (row locks, for an EXPLAIN ANALYZE of DML) across an
  * extra round trip on a cold cache.
+ *
+ * On the read-only branch, the session's `standard_conforming_strings` is
+ * checked in the same round trip as the backend pid (see
+ * {@link assertStandardConformingStrings}). A role-level `ALTER ROLE ... SET
+ * standard_conforming_strings = off` would otherwise make sql-guard's literal
+ * scanner disagree with the server's parser, so a statement it approves could
+ * mean something else to postgres.
  */
 async function runUserSqlInTransaction(
   begin: string,
@@ -1544,6 +1944,10 @@ async function runUserSqlInTransaction(
     // auditUserStatement for why. Whatever fails in here is the statement's
     // one `ok: false` line.
     outcome = await auditUserStatement(sql, params, async () => {
+      // Already cancelled by the client before anything was sent: refuse here
+      // (inside the audited span, so the refusal still gets its audit line)
+      // without checking out a connection that would only be thrown away.
+      if (currentRequestSignal()?.aborted === true) throw preSendCancelError();
       // Inside the audited span, so a refused statement leaves its line too.
       if (readOnly) assertReadOnlyStatement(sql);
       checkout = await acquireClient();
@@ -1551,7 +1955,13 @@ async function runUserSqlInTransaction(
       return runGuarded(checkout, async (guard) => {
         await client.query(begin);
         state.began = true;
-        await guard.identifyBackend();
+        // When the statement contains a backslash, the same round trip also
+        // returns the session's standard_conforming_strings, and a session with
+        // it off is refused before the user's SQL is sent -- on EVERY path, not
+        // just read-only: EXPLAIN ANALYZE with ALLOW_WRITES=1 scans the caller's
+        // SQL with the same scanner before this run, and the rollback path is
+        // no weaker than pg_readonly.
+        await guard.identifyBackend(needsStringSettingCheck(sql));
         if (hooks.teardown) {
           await client.query(`SAVEPOINT ${HOOK_SAVEPOINT}`);
           state.hookSavepoint = true;
@@ -1574,8 +1984,10 @@ async function runUserSqlInTransaction(
   if (checkout === undefined) return failed ?? { ok: false, error: "no connection" };
   const { client, release } = checkout;
   // The guard already closed this connection; there is nothing to finish on it.
+  // Unless the request was cancelled before anything was sent: a healthy,
+  // untouched checkout goes back to the pool, not into the discard log.
   if (aborted) {
-    release(aborted);
+    release(aborted.neverSent ? undefined : aborted);
     return failed ?? { ok: false, error: aborted.message };
   }
   const finished = await finishTransaction(checkout, state, hooks);
@@ -1657,12 +2069,18 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
   let checkout: Checkout | undefined;
   // Set when this connection must not go back to the pool.
   let discard: Error | undefined;
+  // A request cancelled before anything was sent: the checkout is untouched,
+  // so it goes back to the pool rather than being discarded.
+  let neverSent = false;
   try {
     const { client, result, viaCursor } = await auditUserStatement(sql, params, async () => {
+      if (currentRequestSignal()?.aborted === true) throw preSendCancelError();
       checkout = await acquireClient();
       const { client } = checkout;
       const bounded = await runGuarded(checkout, async (guard) => {
         await client.query("BEGIN");
+        // No statement scan runs on this path (ALLOW_WRITES), so there is no
+        // scanner-vs-server disagreement to guard against here.
         await guard.identifyBackend();
         guard.limitResultBytes(maxBytes);
         // completeStatement: this transaction COMMITs, so a truncated result
@@ -1676,7 +2094,8 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
     return { ok: true, data: toQueryResult(result, maxRows, typeNames, viaCursor) };
   } catch (err) {
     if (err instanceof StatementAbortError) {
-      discard = err;
+      if (err.neverSent) neverSent = true;
+      else discard = err;
     } else if (checkout !== undefined) {
       try {
         await checkout.client.query("ROLLBACK");
@@ -1688,8 +2107,9 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
   } finally {
     if (checkout !== undefined) {
       // A committed SET ROLE would otherwise reach the next call on this
-      // connection, read-only ones included.
-      discard ??= await resetSession(checkout.client);
+      // connection, read-only ones included. A cancellation before anything
+      // was sent left nothing to reset.
+      if (!neverSent) discard ??= await resetSession(checkout.client);
       checkout.release(discard);
     }
   }

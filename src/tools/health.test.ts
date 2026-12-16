@@ -60,6 +60,10 @@ function rowsFor(sql: string, waitEvent: WaitEventPair = DEFAULT_WAIT_EVENT): Re
     case "size":
       return [{ database: "stubdb", size_pretty: "12 MB", size_bytes: "12582912" }];
     case "conns":
+      // `total: "9"` with `cluster_client_backends: "11"`: the former is the
+      // current DB's client sessions (the six buckets above sum to it), the
+      // latter is every client session cluster-wide. Background workers
+      // attached to this database are in NEITHER number.
       return [
         {
           total: "9",
@@ -182,10 +186,13 @@ function filterFor(sql: string, alias: string): string {
   throw new Error(`unbalanced parens in the FILTER for ${alias}`);
 }
 
-function evalClause(clause: string, state: string | null): boolean {
+function evalClause(clause: string, state: string | null, backendType: string): boolean {
   // Every imagined fixture row is in the current database, so the datname
-  // guard is satisfied and the state predicate is what decides the bucket.
+  // guard is satisfied and the backend_type / state predicates are what decide
+  // the bucket.
   if (clause === "datname = current_database()") return true;
+  const backendEq = /^backend_type = '(.+)'$/.exec(clause);
+  if (backendEq) return backendType === backendEq[1];
   if (clause === "state IS NULL") return state === null;
   if (clause === "state IS NOT NULL") return state !== null;
   const eq = /^state = '(.+)'$/.exec(clause);
@@ -200,11 +207,14 @@ function evalClause(clause: string, state: string | null): boolean {
   throw new Error(`unrecognized FILTER clause: ${clause}`);
 }
 
-function bucketCounts(predicate: string, state: string | null): boolean {
+/** Backend type every fixture row is assumed to have unless stated otherwise. */
+const CLIENT_BACKEND = "client backend";
+
+function bucketCounts(predicate: string, state: string | null, backendType: string = CLIENT_BACKEND): boolean {
   return predicate
     .replace(/^WHERE /, "")
     .split(/ AND /)
-    .every((clause) => evalClause(clause.trim(), state));
+    .every((clause) => evalClause(clause.trim(), state, backendType));
 }
 
 describe("pg_health (stubbed connect, no live DB)", () => {
@@ -277,16 +287,42 @@ describe("pg_health (stubbed connect, no live DB)", () => {
     }
   });
 
-  it("total counts every row the six buckets partition", async () => {
+  it("total counts every client row the six buckets partition", async () => {
     installStub();
     await pgHealth.handler({});
     const total = filterFor(sqlFor("conns"), "total");
-    // `total` filters on datname alone. A state predicate here would break the
-    // sum-to-total invariant from the other side: the buckets would be
+    // `total` filters on datname plus `backend_type = 'client backend'`, the
+    // same scope every bucket below uses. A state predicate here would break
+    // the sum-to-total invariant from the other side: the buckets would be
     // complete while the number they are checked against was not.
-    assert.equal(total, "WHERE datname = current_database()");
+    assert.equal(total, "WHERE datname = current_database() AND backend_type = 'client backend'");
     for (const state of DOCUMENTED_STATES) {
       assert.ok(bucketCounts(total, state), `total should count state ${JSON.stringify(state)}`);
+    }
+  });
+
+  // An autovacuum worker attached to this database carries datname =
+  // current_database() and reports `state` NULL between tables. Without the
+  // backend_type predicate it landed in state_unavailable, so a non-zero
+  // bucket read as "your role cannot see other sessions" when it only meant
+  // "autovacuum is running here". Scope it out of total too, or the six
+  // buckets would stop summing to total.
+  it("excludes a non-client backend from total and from every bucket", async () => {
+    installStub();
+    await pgHealth.handler({});
+    const sql = sqlFor("conns");
+    const predicates = [...BUCKETS, "total"].map((b) => [b, filterFor(sql, b)] as const);
+    for (const [bucket, predicate] of predicates) {
+      assert.equal(
+        bucketCounts(predicate, null, "autovacuum worker"),
+        false,
+        `${bucket} must not count a background worker with NULL state`,
+      );
+      assert.equal(
+        bucketCounts(predicate, "active", "autovacuum worker"),
+        false,
+        `${bucket} must not count a background worker`,
+      );
     }
   });
 
@@ -305,10 +341,12 @@ describe("pg_health (stubbed connect, no live DB)", () => {
     assert.deepEqual(hits, ["other"]);
   });
 
-  it("state_unavailable counts state IS NULL, making an unprivileged under-count visible", async () => {
+  it("state_unavailable counts NULL-state client sessions, making an unprivileged under-count visible", async () => {
     installStub();
     const res = (await pgHealth.handler({})) as HealthResponse;
-    assert.match(filterFor(sqlFor("conns"), "state_unavailable"), /state IS NULL/);
+    const pred = filterFor(sqlFor("conns"), "state_unavailable");
+    assert.match(pred, /state IS NULL/);
+    assert.match(pred, /backend_type = 'client backend'/);
     // Without this bucket a role lacking pg_read_all_stats / pg_monitor sees
     // its own sessions only and reports a confident `active: 0` on a busy
     // database. It is a visibility gap on a SUCCESSFUL query, so _warnings

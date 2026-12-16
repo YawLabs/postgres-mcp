@@ -32,7 +32,7 @@
  * wire, because no unit test of this module can observe it.
  */
 
-import { errorMessage } from "./api.js";
+import { formatPgError, runWithRequestSignal } from "./api.js";
 import { runWithAuditTool } from "./audit.js";
 
 // The SDK's `CallToolResult` carries an index signature (`[x: string]: unknown`)
@@ -49,6 +49,23 @@ export interface McpToolResponse {
 }
 
 type ToolHandler = (input: unknown) => Promise<unknown>;
+
+/**
+ * The subset of the SDK's `ServerContext` the wrapper reads. The SDK calls a
+ * registered tool callback as `(args, ctx)` and puts the request's
+ * AbortSignal at `ctx.mcpReq.signal` (see Protocol in @modelcontextprotocol/
+ * server); a top-level `signal` is accepted too for callers that pass one
+ * directly. Absent ctx (direct handler tests) means no cancellation, exactly
+ * as before.
+ */
+export interface ToolCallContext {
+  mcpReq?: { signal?: AbortSignal };
+  signal?: AbortSignal;
+}
+
+function requestSignalOf(ctx: ToolCallContext | undefined): AbortSignal | undefined {
+  return ctx?.mcpReq?.signal ?? ctx?.signal;
+}
 
 /**
  * Re-parse the serialized payload into the object MCP carries as
@@ -142,11 +159,25 @@ function jsonReplacer(this: unknown, key: string, value: unknown): unknown {
  * is that upstream. Without it an operator reading the trail sees the statements
  * but not which tool issued them. `runWithAuditTool` short-circuits to a plain
  * call when auditing is off, so the default path pays nothing for the frame.
+ *
+ * `ctx` is the SDK's per-request context; its `mcpReq.signal` is established
+ * for the handler in api.ts's request-signal AsyncLocalStorage so that a client
+ * cancelling the request cancels the statement in flight. Without a ctx (or
+ * without a signal on it) behaviour is unchanged.
+ *
+ * A thrown error is formatted with `formatPgError`, like every runner's own
+ * `{ ok: false }` text: a `withSharedClient` connect failure reaches this
+ * catch, and its hint (missing DATABASE_URL, etc.) and code have to surface
+ * here too.
  */
-export function wrapToolHandler(handler: ToolHandler, toolName: string): (input: unknown) => Promise<McpToolResponse> {
-  return async (input: unknown): Promise<McpToolResponse> => {
+export function wrapToolHandler(
+  handler: ToolHandler,
+  toolName: string,
+): (input: unknown, ctx?: ToolCallContext) => Promise<McpToolResponse> {
+  return async (input: unknown, ctx?: ToolCallContext): Promise<McpToolResponse> => {
     try {
-      const result = await runWithAuditTool(toolName, () => handler(input));
+      const signal = requestSignalOf(ctx);
+      const result = await runWithRequestSignal(signal, () => runWithAuditTool(toolName, () => handler(input)));
 
       // The handler contract is `{ ok, data?, error? }` (api.ts:ApiResponse),
       // but `handler` is typed loosely. Guard before the blind cast so a future
@@ -204,10 +235,12 @@ export function wrapToolHandler(handler: ToolHandler, toolName: string): (input:
       if (structured !== undefined) envelope.structuredContent = structured;
       return envelope;
     } catch (err) {
-      // errorMessage, not err.message: a refused connection can arrive as an
-      // AggregateError with an empty message (see api.ts:errorMessage).
+      // formatPgError, not err.message: a refused connection can arrive as an
+      // AggregateError with an empty message (see api.ts:errorMessage), and an
+      // error carrying a Postgres `hint` / code -- a withSharedClient connect
+      // failure in particular -- must read the same here as in the runners.
       return {
-        content: [{ type: "text" as const, text: `Error: ${errorMessage(err)}` }],
+        content: [{ type: "text" as const, text: `Error: ${formatPgError(err)}` }],
         isError: true,
       };
     }

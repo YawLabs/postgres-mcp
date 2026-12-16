@@ -498,10 +498,15 @@ describe("getPool().connect() appears only inside acquireClient", () => {
       });
     }
     assert.deepEqual(offenders, [], "a raw pool checkout has no 'error' listener -- go through acquireClient()");
-    // api.ts holds exactly two: acquireClient's pool checkout, and
-    // terminateBackend's standalone pg.Client, which attaches its own 'error'
-    // listener before connecting.
-    assert.equal(inApi.length, 2, `expected acquireClient + terminateBackend in api.ts, got ${JSON.stringify(inApi)}`);
+    // api.ts holds exactly three: acquireClient's pool checkout, and the
+    // standalone pg.Client connects in terminateBackend and cancelBackend (the
+    // out-of-band deadline/cancel paths), each of which attaches its own
+    // 'error' listener before connecting.
+    assert.equal(
+      inApi.length,
+      3,
+      `expected acquireClient + terminateBackend + cancelBackend in api.ts, got ${JSON.stringify(inApi)}`,
+    );
     assert.ok(
       inApi.some((c) => /\bgetPool\(\)\s*\.connect\(/.test(c)),
       "acquireClient's getPool().connect() not found; the scan may be broken",
@@ -1350,6 +1355,103 @@ describe("pg_list_roles member_of (stubbed pool, no live DB)", () => {
     assert.doesNotMatch(pgListRoles.description, /inherited role memberships/);
     assert.match(pgListRoles.description, /DIRECT role memberships/);
   });
+
+  // Task 4: pg_list_roles used to be unbounded. `limit` is a bound SQL LIMIT
+  // (a huge role catalog is a bounded result now), and direct callers bypass
+  // Zod so the handler must re-apply the 200 default itself.
+  it("binds `limit` into a SQL LIMIT and defaults it to 200 for direct callers", async () => {
+    let seenSql = "";
+    let seenParams: unknown[] = [];
+    stubPoolQuery(async (text, params) => {
+      seenSql = text;
+      seenParams = params;
+      return { rows: [] };
+    });
+    await pgListRoles.handler({});
+    assert.match(seenSql, /ORDER BY r\.rolname\n\s+LIMIT \$1/);
+    assert.deepEqual(seenParams, [200]);
+
+    await pgListRoles.handler({ limit: 7 });
+    assert.deepEqual(seenParams, [7]);
+  });
+
+  it("caps limit at 1000 and rejects 0 in the inputSchema", () => {
+    assert.equal(pgListRoles.inputSchema.safeParse({ limit: 1000 }).success, true);
+    assert.equal(pgListRoles.inputSchema.safeParse({ limit: 1001 }).success, false);
+    assert.equal(pgListRoles.inputSchema.safeParse({ limit: 0 }).success, false);
+  });
+});
+
+// pg_table_privileges limit: the query has an OPTIONAL `table` placeholder, so
+// the limit placeholder number moves between $2 and $3. A hard-coded $2 that
+// collides with `table_name = $2` would bind the caller's limit as a table name.
+describe("pg_table_privileges limit (stubbed pool, no live DB)", () => {
+  const pgTablePrivileges = adminTools.find((t) => t.name === "pg_table_privileges")!;
+  useStubbedPool();
+
+  async function capture(input: Record<string, unknown>) {
+    let sql = "";
+    let params: unknown[] = [];
+    stubPoolQuery(async (text, p) => {
+      sql = text;
+      params = p;
+      return { rows: [] };
+    });
+    const res = (await pgTablePrivileges.handler(input)) as { ok: boolean };
+    assert.equal(res.ok, true);
+    return { sql, params };
+  }
+
+  it("binds limit as $2 when no table is given", async () => {
+    const { sql, params } = await capture({});
+    assert.match(sql, /LIMIT \$2/);
+    assert.deepEqual(params, ["public", 200]);
+  });
+
+  it("binds limit as $3 when table is given, after the table placeholder", async () => {
+    const { sql, params } = await capture({ schema: "s", table: "t" });
+    assert.match(sql, /AND table_name = \$2/);
+    assert.match(sql, /LIMIT \$3/);
+    assert.deepEqual(params, ["s", "t", 200]);
+  });
+
+  it("description says results are capped at limit", () => {
+    assert.match(pgTablePrivileges.description, /capped at `limit` \(default 200, max 1000\)/);
+  });
+});
+
+// pg_replication_status limit: slots and replicas are each capped in SQL.
+describe("pg_replication_status limit (stubbed connect, no live DB)", () => {
+  useStubbedPool();
+
+  it("binds limit into both the slots and replicas queries, defaulting to 200", async () => {
+    const seen: { sql: string; params: unknown[] }[] = [];
+    const client = stubClient(async (sql: string, params: unknown[] = []) => {
+      seen.push({ sql, params });
+      return { rows: sql.includes("is_in_recovery") ? [{ is_in_recovery: false, wal_position: "0/1" }] : [] };
+    });
+    stubConnect(() => client);
+    await pgReplicationStatus.handler();
+    const slots = seen.find((q) => q.sql.includes("pg_replication_slots"))!;
+    const replicas = seen.find((q) => q.sql.includes("pg_stat_replication"))!;
+    assert.match(slots.sql, /ORDER BY slot_name\s+LIMIT \$1/);
+    assert.deepEqual(slots.params, [200]);
+    assert.match(replicas.sql, /ORDER BY application_name\s+LIMIT \$1/);
+    assert.deepEqual(replicas.params, [200]);
+  });
+
+  it("passes an explicit limit to both queries", async () => {
+    const seen: { sql: string; params: unknown[] }[] = [];
+    const client = stubClient(async (sql: string, params: unknown[] = []) => {
+      seen.push({ sql, params });
+      return { rows: sql.includes("is_in_recovery") ? [{ is_in_recovery: false, wal_position: "0/1" }] : [] };
+    });
+    stubConnect(() => client);
+    await pgReplicationStatus.handler({ limit: 3 });
+    for (const table of ["pg_replication_slots", "pg_stat_replication"]) {
+      assert.deepEqual(seen.find((q) => q.sql.includes(table))?.params, [3], table);
+    }
+  });
 });
 
 describe("pg_inspect_locks (blocked, blocking) pairs (stubbed pool, no live DB)", () => {
@@ -1551,5 +1653,15 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
       );
       assert.equal(res.data?.[0]?.stats_reset, STUB_STATS_RESET);
     }
+  });
+
+  it("the description does not promise free space that neither branch returns", () => {
+    // Neither the estimate nor the pgstattuple branch returns free space, so
+    // an agent that read "dead tuples + free space" would expect a column that
+    // does not exist. The description must describe what IS returned: dead
+    // tuples / dead_ratio plus relation size.
+    assert.doesNotMatch(pgTableBloat.description, /dead tuples \+ free space/);
+    assert.match(pgTableBloat.description, /Free space inside a relation is NOT reported/);
+    assert.match(pgTableBloat.description, /dead-tuple ratio/);
   });
 });

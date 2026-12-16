@@ -14,7 +14,8 @@ import {
   runReadOnly,
   runReadWriteRollback,
 } from "../api.js";
-import { leadingKeyword } from "../sql-guard.js";
+import { auditRefusal } from "../audit.js";
+import { BLOCKED_CODE, findBlockedFunction, leadingKeyword } from "../sql-guard.js";
 import { identSchema, paramsArray } from "./params.js";
 
 // EXPLAIN's SERIALIZE is an enum, not a boolean: it picks how far the executor
@@ -339,11 +340,23 @@ export const explainTools = [
         hypothetical_indexes?: { table: string; columns: string[]; using?: string }[];
       };
 
+      // Every refusal below happens BEFORE a runner is reached, so api.ts's
+      // audited span never sees the call and the trail would show nothing for
+      // it. auditRefusal writes the one `user` `ok: false` line. Refusals that
+      // are not a runner's are the only ones recorded here: once the call
+      // reaches runReadOnly / runReadWriteRollback, api.ts audits its own step
+      // (and a guard refusal inside it carries PGMCP_BLOCKED) -- a second line
+      // here would double-log. `code` is passed only by the read-only guard
+      // refusal (PGMCP_BLOCKED); a rejected option carries no code, the way a
+      // connect timeout carries none.
+      const auditRefused = (code?: string): void => auditRefusal(sql, params?.length ?? 0, code);
+
       // LLMs often pass pre-wrapped SQL like "EXPLAIN ANALYZE SELECT ..." which
       // would become "EXPLAIN (ANALYZE) EXPLAIN ANALYZE SELECT ..." below -
       // a syntax error. Reject with a clear hint so the next call is correct.
       const leading = leadingKeyword(sql);
       if (leading === "EXPLAIN") {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -356,6 +369,7 @@ export const explainTools = [
       // and would execute the statement with `analyze: false`. The option list
       // built below makes that a syntax error anyway; this says why.
       if (leading === "ANALYZE" || leading === "ANALYSE" || leading === "VERBOSE") {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -370,6 +384,7 @@ export const explainTools = [
       // re-check membership here. Without it, an arbitrary string would be
       // pasted inside `EXPLAIN (...)`.
       if (serialize !== undefined && !(SERIALIZE_MODES as readonly string[]).includes(serialize)) {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -400,6 +415,7 @@ export const explainTools = [
         if (!timing) analyzeOnly.push("timing");
       }
       if (analyzeOnly.length > 0) {
+        auditRefused();
         const named = analyzeOnly.map((o) => `\`${o}\``).join(", ");
         return {
           ok: false,
@@ -414,6 +430,7 @@ export const explainTools = [
       // combination, so reject it here rather than paying a round trip to be
       // told the same thing less clearly.
       if (generic_plan && analyze) {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -426,6 +443,7 @@ export const explainTools = [
       // of the option -- the placeholders must stay unbound for the planner to
       // produce the generic plan.
       if (generic_plan && (params?.length ?? 0) > 0) {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -442,7 +460,10 @@ export const explainTools = [
       // round-trip a connection acquire and a CREATE INDEX failure.
       for (const idx of hypoIndexes) {
         const err = validateHypoIndex(idx);
-        if (err) return { ok: false, error: err };
+        if (err) {
+          auditRefused();
+          return { ok: false, error: err };
+        }
       }
 
       // HypoPG only injects into a plain EXPLAIN: hypo_is_simple_explain()
@@ -454,6 +475,7 @@ export const explainTools = [
       // `costs: false` is deliberately NOT refused: COSTS OFF plans still use
       // the hypothetical index (measured on the same three majors).
       if (hypoIndexes.length > 0 && analyze) {
+        auditRefused();
         return {
           ok: false,
           error:
@@ -462,6 +484,33 @@ export const explainTools = [
             "silently be the real one. Drop `analyze` to see the plan with the hypothetical indexes, " +
             "or drop `hypothetical_indexes` to measure the real plan.",
         };
+      }
+
+      // EXPLAIN ANALYZE with writes allowed runs through runReadWriteRollback,
+      // which is NOT read-only and therefore never calls assertReadOnlyStatement
+      // (api.ts passes readOnly: false). That left the statement's own calls
+      // unguarded on the one path that EXECUTES them: `SELECT dblink_exec(...)`
+      // or `pg_terminate_backend(...)` inside the EXPLAIN ran for real and
+      // persisted outside the rollback. The guard is applied here, to the
+      // caller's inner `sql`, before the version probe and the HypoPG check so
+      // a refused statement costs no round trip. The read-only path already
+      // gets the whole check inside api. `findBlockedFunction`, not
+      // assertReadOnlyStatement: the composed `EXPLAIN (...)` wrapper is not a
+      // statement the leading-keyword list is about (it is always EXPLAIN), and
+      // scanning the caller's own text names the offending function cleanly.
+      if (analyze && isWritesAllowed()) {
+        const blocked = findBlockedFunction(sql);
+        if (blocked !== null) {
+          auditRefused(BLOCKED_CODE);
+          return {
+            ok: false,
+            error:
+              `Blocked: \`${blocked}\` acts outside the transaction or runs SQL from text, so EXPLAIN ANALYZE ` +
+              "would execute it for real even though writes are rolled back. Remove the call. If you really need " +
+              "it, run it through `pg_query` with ALLOW_WRITES=1 and a role granted only that capability -- " +
+              "`pg_explain` does not execute blocked functions on the analyze path.",
+          };
+        }
       }
 
       // Options that do not parse at all on an older server: postgres answers
@@ -500,11 +549,18 @@ export const explainTools = [
           // that answered something unparsable; that one still reads as
           // "could not be determined" below.
           const probeFailure = serverVersion === 0 ? getVersionProbeFailure() : undefined;
-          if (probeFailure !== undefined) return { ok: false, error: formatPgError(probeFailure) };
+          if (probeFailure !== undefined) {
+            // No auditRefused() here: the failed version probe already wrote
+            // its own internal ok:false line for this call (see
+            // src/audit.test.ts "the probe's line, and the probe's error"),
+            // and a second line would double-log one call.
+            return { ok: false, error: formatPgError(probeFailure) };
+          }
           const server =
             serverVersion === 0
               ? "the server version could not be determined, so the oldest supported behavior is assumed"
               : `this server reports PostgreSQL ${Math.floor(serverVersion / 10_000)}`;
+          auditRefused();
           return {
             ok: false,
             error: `Unsupported EXPLAIN option for this server: ${unsupported
@@ -563,8 +619,12 @@ export const explainTools = [
              SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'hypopg'
            ) AS installed`,
         );
-        if (!check.ok) return check;
+        if (!check.ok) {
+          auditRefused();
+          return check;
+        }
         if (!check.data?.[0]?.installed) {
+          auditRefused();
           return {
             ok: false,
             error:

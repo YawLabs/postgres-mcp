@@ -159,7 +159,9 @@ export const schemaTools = [
       "`has_period`, and columns report `not_null_validated` -- a NOT VALID not-null constraint " +
       "means `nullable: false` can still hide NULLs. A foreign key to or from a partitioned table " +
       "is listed once, as declared, not once per partition; `referenced_by` on a partition " +
-      "includes the foreign keys that reference its partitioned parent.",
+      "includes the foreign keys that reference its partitioned parent. " +
+      "The columns / indexes / constraints / foreign_keys / referenced_by / partitions lists " +
+      "are NOT capped -- they describe one relation and return every row.",
     annotations: {
       title: "Describe table",
       readOnlyHint: true,
@@ -653,7 +655,8 @@ export const schemaTools = [
     name: "pg_list_views",
     description:
       "List views and materialized views in a schema with their SQL definitions. Use this over " +
-      "`pg_list_tables` with `includeViews: true` when you want the view body, not just names.",
+      "`pg_list_tables` with `includeViews: true` when you want the view body, not just names. " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by view name.",
     annotations: {
       title: "List views with definitions",
       readOnlyHint: true,
@@ -664,6 +667,7 @@ export const schemaTools = [
     inputSchema: z.object({
       schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
       includeMaterialized: z.boolean().default(true).describe("If true, include materialized views."),
+      limit: z.number().int().min(1).max(1000).default(200).describe("Max views to return (default 200, max 1000)."),
     }),
     outputSchema: rowsOutput(
       z.object({
@@ -676,9 +680,14 @@ export const schemaTools = [
     ),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct callers -- see pg_list_tables above.
-      const { schema = "public", includeMaterialized = true } = input as {
+      const {
+        schema = "public",
+        includeMaterialized = true,
+        limit = 200,
+      } = input as {
         schema?: string;
         includeMaterialized?: boolean;
+        limit?: number;
       };
       const kinds = includeMaterialized ? "('v', 'm')" : "('v')";
       return runInternal<{ name: string; type: string; definition: string }>(
@@ -690,8 +699,9 @@ export const schemaTools = [
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = $1
            AND c.relkind IN ${kinds}
-         ORDER BY c.relname`,
-        [schema],
+         ORDER BY c.relname
+         LIMIT $2`,
+        [schema, limit],
       );
     },
   },
@@ -700,7 +710,8 @@ export const schemaTools = [
     name: "pg_list_functions",
     description:
       "List functions, procedures, and aggregates in a schema. Returns name, arguments, return type, " +
-      "kind (function/procedure/aggregate/window), and implementation language.",
+      "kind (function/procedure/aggregate/window), and implementation language. " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by name.",
     annotations: {
       title: "List functions and procedures",
       readOnlyHint: true,
@@ -710,6 +721,13 @@ export const schemaTools = [
     },
     inputSchema: z.object({
       schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(1000)
+        .default(200)
+        .describe("Max functions / procedures to return (default 200, max 1000)."),
     }),
     outputSchema: rowsOutput(
       z.object({
@@ -725,8 +743,8 @@ export const schemaTools = [
       }),
     ),
     handler: async (input: unknown) => {
-      // Zod default re-applied for direct callers -- see pg_list_tables above.
-      const { schema = "public" } = input as { schema?: string };
+      // Zod defaults re-applied for direct callers -- see pg_list_tables above.
+      const { schema = "public", limit = 200 } = input as { schema?: string; limit?: number };
       // `return_type` is `string | null`: pg_get_function_result yields NULL for
       // a procedure, and prokind 'p' is one of the kinds this query returns.
       return runInternal<{
@@ -752,8 +770,9 @@ export const schemaTools = [
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
          JOIN pg_catalog.pg_language l ON l.oid = p.prolang
          WHERE n.nspname = $1
-         ORDER BY p.proname, p.oid`,
-        [schema],
+         ORDER BY p.proname, p.oid
+         LIMIT $2`,
+        [schema, limit],
       );
     },
   },
@@ -763,7 +782,8 @@ export const schemaTools = [
     description:
       "List installed PostgreSQL extensions. Returns name, version, schema, and description. " +
       "Useful to check for pgvector, postgis, pg_stat_statements, uuid-ossp, etc. before writing " +
-      "queries that rely on them.",
+      "queries that rely on them. " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by extension name.",
     annotations: {
       title: "List installed extensions",
       readOnlyHint: true,
@@ -771,7 +791,15 @@ export const schemaTools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    inputSchema: z.object({}),
+    inputSchema: z.object({
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(1000)
+        .default(200)
+        .describe("Max extensions to return (default 200, max 1000)."),
+    }),
     outputSchema: rowsOutput(
       z.object({
         name: z.string(),
@@ -781,7 +809,11 @@ export const schemaTools = [
         description: z.string().nullable(),
       }),
     ),
-    handler: async () => {
+    handler: async (input?: unknown) => {
+      // Zod default re-applied for direct callers -- see pg_list_tables above.
+      // `input` is optional and `?? {}` because this handler used to take no
+      // arguments and existing callers still invoke it bare.
+      const { limit = 200 } = (input ?? {}) as { limit?: number };
       return runInternal<{ name: string; version: string; schema: string; description: string | null }>(
         `SELECT
            e.extname AS name,
@@ -791,7 +823,9 @@ export const schemaTools = [
          FROM pg_catalog.pg_extension e
          JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
          LEFT JOIN pg_catalog.pg_description d ON d.objoid = e.oid AND d.classoid = 'pg_extension'::regclass
-         ORDER BY e.extname`,
+         ORDER BY e.extname
+         LIMIT $1`,
+        [limit],
       );
     },
   },

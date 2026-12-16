@@ -10,11 +10,14 @@
  *
  *   YAW_MCP_MIN               the @yawlabs/mcp version README.md names as the
  *                             floor ("Tested with Yaw MCP X.Y.Z or newer.").
- *   YAW_MCP_COMPLIANCE_RANGE  the @yawlabs/mcp-compliance range that release pins
- *                             in its dependencies -- the grader yaw-mcp itself
- *                             uses, and so the one a @yawlabs/mcp-compliance
+ *   YAW_MCP_COMPLIANCE_RANGE  the @yawlabs/mcp-compliance specifier that release
+ *                             pins in its dependencies -- the grader yaw-mcp
+ *                             itself uses, and so the one a @yawlabs/mcp-compliance
  *                             devDependency in this repo must grade with.
  *                             Read it with `npm view @yawlabs/mcp@<min> dependencies`.
+ *                             Yaw MCP 1.2.10 pins it exactly ("0.21.5"), where
+ *                             1.1.18 pinned a caret range ("^0.20.4"): compare
+ *                             the specifier as written, not as a range.
  *
  * DRIFT (offline, exit 1). Two things go wrong when the floor is bumped by hand:
  *   (a) the @yawlabs/mcp-compliance devDependency is left on the old range, so the
@@ -48,9 +51,9 @@ import { fileURLToPath } from "node:url";
 import { compareVersions, isMainModule, parseVersion } from "./lib/versions.mjs";
 
 /** The Yaw MCP release this server is tested with. Bump both together. */
-export const YAW_MCP_MIN = "1.1.18";
-/** The @yawlabs/mcp-compliance range @yawlabs/mcp YAW_MCP_MIN pins. */
-export const YAW_MCP_COMPLIANCE_RANGE = "^0.20.4";
+export const YAW_MCP_MIN = "1.2.10";
+/** The @yawlabs/mcp-compliance version (or range) @yawlabs/mcp YAW_MCP_MIN pins. */
+export const YAW_MCP_COMPLIANCE_RANGE = "0.21.5";
 
 const args = process.argv.slice(2);
 const OFFLINE = args.includes("--offline");
