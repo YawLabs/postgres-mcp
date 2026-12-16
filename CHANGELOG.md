@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-16
+
 ### Added
 - **`POSTGRES_LOCK_TIMEOUT_MS` and `POSTGRES_IDLE_IN_TRANSACTION_TIMEOUT_MS`** -- optional startup GUCs
   (`lock_timeout`, `idle_in_transaction_session_timeout`), an integer from 0 (disabled) to 2147483647. Unset leaves
