@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor moves from 0.25.0 to 0.27.0, so the `postgres-mcp` launcher no longer runs the server on an older oam.**
+  `OAM_MIN` in `bin/postgres-mcp.mjs` is `[0, 27, 0]`; README and the launcher tests follow. Verified on the installed oam
+  0.27.0 (aarch64-pc-windows-msvc): `oam run dist/index.js` completed the MCP handshake (26 tools) and `oam check` left the
+  working directory clean. 0.27.0's changes are outside the launcher's path (`oam install` lifecycle-script trust,
+  `--enable-source-maps`/`--process-timeout`/`--pending-deprecation` hostable flags, `child.unref()`/`ref()`, POSIX
+  `detached` setsid, `windowsVerbatimArguments` on non-shell Windows spawns, a capped bytecode cache, cheaper
+  `Hash#update` / `new URL()` / resolver lookups); `oam run` and the `--permission` grant flags this launcher rides on
+  are unchanged.
+- **The Yaw MCP floor moves from 1.2.10 to 1.2.11** (`YAW_MCP_MIN`, and README's "Tested with Yaw MCP 1.2.11 or newer").
+  1.2.11 still pins `@yawlabs/mcp-compliance` 0.21.5 exactly (`YAW_MCP_COMPLIANCE_RANGE` unchanged). 1.2.11's changes are
+  the gateway's own oam launch surface (its oam floor to 0.27.0, `--pending-deprecation` / `--process-timeout` hostable
+  flags, the Windows `npx` rewrite gated on the host oam version): nothing server-side changes. Tool annotations
+  (`readOnlyHint` / `destructiveHint`) and `isError: true` results as recorded at 1.2.10.
+- **TypeScript 7.1.2** (devDependency `^7.0.2` -> `^7.1.2`): `tsc --noEmit` clean and the full suite passes unchanged.
+
 ## [0.17.0] - 2026-12-16
 
 ### Added
