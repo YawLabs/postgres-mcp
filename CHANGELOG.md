@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-21
+
 ### Changed
 - **The oam floor moves from 0.25.0 to 0.27.0, so the `postgres-mcp` launcher no longer runs the server on an older oam.**
   `OAM_MIN` in `bin/postgres-mcp.mjs` is `[0, 27, 0]`; README and the launcher tests follow. Verified on the installed oam
