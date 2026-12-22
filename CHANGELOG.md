@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor moves from 0.27.0 to 0.28.0, so the `postgres-mcp` launcher no longer runs the server on oam 0.27.0.**
+  `OAM_MIN` in `bin/postgres-mcp.mjs` is `[0, 28, 0]`; README and the launcher tests follow. Verified on the installed oam
+  0.28.0 (win32-arm64, Node 26.15.1, `oam --version` -> `oam 0.28.0`): `oam run dist/index.js` completed the MCP handshake
+  listing all 26 tools (`pg_readonly`, `pg_query`, `pg_list_schemas`, `pg_list_tables`, `pg_describe_table`,
+  `pg_list_views`, `pg_list_functions`, `pg_list_extensions`, `pg_search_columns`, `pg_explain`, `pg_index_advisor`,
+  `pg_health`, `pg_top_queries`, `pg_seq_scan_tables`, `pg_unused_indexes`, `pg_io_stats`, `pg_inspect_locks`,
+  `pg_list_roles`, `pg_table_privileges`, `pg_kill`, `pg_replication_status`, `pg_advisor`, `pg_table_bloat`,
+  `pg_show_settings`, `pg_activity`, `pg_server_stats`), and `oam check` is clean (0 non-error diagnostics). 0.28.0 is a
+  runtime and package-manager release: `process.execArgv` includes the eval flag and its source token, `process._eval`
+  carries the eval source, and `child_process.fork()` strips the inherited eval pair; `Hash#update` on a detached or
+  out-of-bounds view hashes empty; `child_process` reads `windowsVerbatimArguments` once; a writing `fs.open` /
+  `fs.openSync` drops the resolver's layout memos; the code-cache sweep keeps the newest-written blob even when it alone
+  exceeds the cap and removes the cap-evicted `.seedrej` tombstone; the HTTP pool's idle reaper checks live origins in
+  O(1) (a `HashSet` instead of a `Vec` scan per proven origin -- the proven-origin `FRESH_GATE` rework landed in 0.27.0,
+  not here); `oam update` skips a missing optional peer; `oam install` skips and prunes extraneous lockfile entries; an
+  `OAM_TRUST_FILE` naming a missing file reports `OAM-PKG0007`; and `OAM_STRICT_SCRIPTS` no longer fails a completed
+  `oam remove`. The hostable node-flag tables are byte-identical to 0.27.0. Nothing here uses those surfaces (`oam run`
+  and the `--permission` grant flags this launcher rides on are unchanged), so no code change was needed beyond the floor,
+  the messages and the fixtures: an at-floor host is 0.28.0, a just-below host is 0.27.x, and a newer release is 0.29.x.
+- **The Yaw MCP floor moves from 1.2.11 to 1.2.12** (`YAW_MCP_MIN`, and README's "Tested with Yaw MCP 1.2.12 or newer").
+  1.2.12 still pins `@yawlabs/mcp-compliance` 0.21.5 exactly (`YAW_MCP_COMPLIANCE_RANGE` unchanged; this repo still has
+  no such devDependency). 1.2.12 is the `yaw-mcp logs --follow` rotation-gap fix plus yaw-mcp's own oam floor move to
+  0.28.0: nothing server-side changes, so no server-side change was needed. `src/yaw-mcp-floor.test.ts` reads the floor
+  from the checker rather than hard-coding it, so its fixtures needed no edit.
+- **TypeScript is already `^7.1.2`** (7.1.2 installed; no `package.json` or `package-lock.json` change). Re-verified:
+  `npx tsc --noEmit` clean, `npm run lint:fix` applies no fixes, both offline floor checkers exit 0 with no drift, and
+  the full `npm test` suite passes (1255 tests, 208 suites, 0 failed, 0 skipped).
+
 ## [0.17.1] - 2026-12-21
 
 ### Changed
