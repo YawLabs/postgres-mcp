@@ -51,7 +51,7 @@ import { fileURLToPath } from "node:url";
 import { compareVersions, isMainModule, parseVersion } from "./lib/versions.mjs";
 
 /** The Yaw MCP release this server is tested with. Bump both together. */
-export const YAW_MCP_MIN = "1.2.12";
+export const YAW_MCP_MIN = "1.2.13";
 /** The @yawlabs/mcp-compliance version (or range) @yawlabs/mcp YAW_MCP_MIN pins. */
 export const YAW_MCP_COMPLIANCE_RANGE = "0.21.5";
 
