@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.YawLabs/postgres-mcp",
-  "description": "PostgreSQL MCP server - query, batch scripts, schema introspection, TypeScript type generation, explain, and health checks for AI assistants",
+  "description": "PostgreSQL MCP: query, batch scripts, schema introspection, TypeScript types, EXPLAIN, DBA health",
   "title": "PostgreSQL MCP Server",
   "repository": {
     "url": "https://github.com/YawLabs/postgres-mcp",

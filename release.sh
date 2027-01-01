@@ -655,6 +655,46 @@ step 3 "Bump version to $VERSION"
 # on disk, which the pre-flight read is no longer evidence of.
 assert_release_branch "before the version bump"
 assert_tested_head "before the version bump"
+
+# server.json must satisfy the MCP Registry's own field limits BEFORE anything
+# is written: before `npm version` dirties the tree, and long before the bump
+# commit, the tag and npm publish. The registry checks these at step 7, which
+# runs after the irreversible npm publish in step 5, so a violation would leave
+# the version live on npm with no registry entry until a re-run -- which is
+# what v0.18.0 hit: a 140-code-point description, refused with HTTP 422
+# "expected length <= 100" after npm and GitHub had shipped. Ported from
+# redis-mcp's release.sh guard; src/release-metadata.test.ts checks the same
+# fields (and that the name is this repo's own) on every `npm test`. Limits
+# from the 2025-12-11 schema server.json declares; lengths are CODE POINTS,
+# which is what JSON Schema maxLength counts.
+if [ -f server.json ]; then
+  REGISTRY_FIELD_ERRS=$(node -e '
+const j = require("./server.json");
+const pkg = require("./package.json");
+const cp = (v) => (typeof v === "string" ? [...v].length : -1);
+const errs = [];
+const dLen = cp(j.description);
+if (dLen < 1) errs.push("description is missing or empty (registry requires 1-100 code points)");
+else if (dLen > 100) errs.push("description is " + dLen + " code points, registry cap is 100 -- trim " + (dLen - 100));
+if (j.title !== undefined) {
+  const tLen = cp(j.title);
+  if (tLen < 1 || tLen > 100) errs.push("title is " + (tLen < 0 ? "not a string" : tLen + " code points") + "; the registry allows 1-100");
+}
+const nLen = cp(j.name);
+if (nLen < 3 || nLen > 200) errs.push("name is " + nLen + " code points; the registry allows 3-200");
+else if (!/^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(j.name)) errs.push("name " + j.name + " does not match the registry pattern (namespace/server)");
+const p0 = (j.packages || [])[0] || {};
+if (p0.registryType !== "npm") errs.push("packages[0].registryType is " + JSON.stringify(p0.registryType) + ", expected \"npm\"");
+if (p0.identifier !== pkg.name) errs.push("packages[0].identifier is " + JSON.stringify(p0.identifier) + ", package.json name is " + JSON.stringify(pkg.name));
+if (!p0.transport || p0.transport.type !== "stdio") errs.push("packages[0].transport.type must be \"stdio\"");
+console.log(errs.join("; "));
+') || fail "Could not read server.json to check the MCP Registry field limits -- is it valid JSON?"
+  if [ -n "$REGISTRY_FIELD_ERRS" ]; then
+    fail "server.json violates the MCP Registry schema: ${REGISTRY_FIELD_ERRS}. Fix it before releasing -- step 7 would otherwise refuse it AFTER step 5's npm publish."
+  fi
+  info "server.json passes the MCP Registry field limits"
+fi
+
 CURRENT_VERSION=$(node -p "require('./package.json').version")
 if [ "$CURRENT_VERSION" = "$VERSION" ]; then
   info "Already at v${VERSION} - skipping"

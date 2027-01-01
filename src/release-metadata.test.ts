@@ -67,6 +67,52 @@ describe("release metadata", () => {
   });
 });
 
+describe("server.json against the MCP Registry's field limits", () => {
+  // The registry checks these at publish (step 7 of release.sh), which runs
+  // AFTER the irreversible npm publish in step 5: a violation leaves the
+  // version live on npm with no registry entry until a re-run. v0.18.0 did
+  // exactly that -- a 140-code-point description, refused with HTTP 422
+  // "expected length <= 100". The numbers come from the 2025-12-11 schema
+  // server.json declares; lengths are CODE POINTS, which is what JSON Schema
+  // maxLength counts. release.sh runs the same check in step 3, before the
+  // bump commit and tag. Ported from redis-mcp.
+  const pkg = readJson("package.json");
+  const server = readJson("server.json");
+
+  it("has a 1-100 code point description", () => {
+    const length = typeof server.description === "string" ? [...server.description].length : -1;
+    assert.ok(
+      length >= 1 && length <= 100,
+      `server.json description is ${length} code points; the registry allows 1-100`,
+    );
+  });
+
+  // title is optional in the schema (the registry only caps it), so absense is
+  // fine but a present one must fit -- the registry would refuse a 140-cp title.
+  it("has a 1-100 code point title when it declares one", () => {
+    if (server.title === undefined) return;
+    const length = typeof server.title === "string" ? [...server.title].length : -1;
+    assert.ok(length >= 1 && length <= 100, `server.json title is ${length} code points; the registry allows 1-100`);
+  });
+
+  it("has the registry name this repo publishes under, in the registry's pattern", () => {
+    assert.equal(server.name, "io.github.YawLabs/postgres-mcp");
+    const length = [...String(server.name)].length;
+    assert.ok(length >= 3 && length <= 200, `name is ${length} code points; the registry allows 3-200`);
+  });
+
+  it("declares the npm package by its package.json name, over stdio", () => {
+    const packages = server.packages as Array<{
+      identifier?: string;
+      registryType?: string;
+      transport?: { type?: string };
+    }>;
+    assert.equal(packages[0]?.registryType, "npm");
+    assert.equal(packages[0]?.identifier, pkg.name);
+    assert.equal(packages[0]?.transport?.type, "stdio");
+  });
+});
+
 describe("release.sh MCP Registry calls", () => {
   const releaseSh = readFileSync(resolve(repoRoot, "release.sh"), "utf-8");
 
@@ -159,5 +205,30 @@ describe("release.sh MCP Registry calls", () => {
   // environment must not stand in for that.
   it("sets the time limit up itself, whatever the environment carries", () => {
     assert.match(releaseSh, /^MCP_TIMEOUT_READY=""$/m);
+  });
+
+  // v0.18.0 shipped a 140-code-point server.json description and the registry
+  // refused it at step 7 with HTTP 422, after npm and the GitHub release were
+  // already public. The field-limit guard must run before the first thing that
+  // writes -- `npm version` -- and so before the bump commit, tag and publish:
+  // a violation then stops the release with the tree still clean. It carries
+  // the same limits the unit tests above assert.
+  it("checks server.json against the registry's field limits before anything is written", () => {
+    const guard = releaseSh.indexOf("REGISTRY_FIELD_ERRS=$(node -e");
+    assert.ok(guard > 0, "release.sh: no registry field-limit guard found");
+    // Anchor on the step NUMBER, not its label wording: an indexOf on a
+    // phrase the script later rewords returns -1, and `guard > -1` would then
+    // pass vacuously.
+    const step3 = releaseSh.search(/^step 3 "/m);
+    assert.ok(step3 > 0, "release.sh: step 3 header not found");
+    assert.ok(guard > step3, "the field-limit guard belongs in step 3");
+    const firstWrite = releaseSh.indexOf('npm version "$VERSION" --no-git-tag-version');
+    assert.ok(firstWrite > 0, "release.sh: 'npm version' not found");
+    assert.ok(guard < firstWrite, "the field-limit guard must run before 'npm version' dirties the tree");
+    assert.ok(guard < releaseSh.indexOf('step 4 "Commit, tag, and push"'), "the guard must run before the bump commit");
+    assert.match(releaseSh, /dLen > 100/, "the guard must enforce the 100-code-point description cap");
+    assert.match(releaseSh, /tLen > 100/, "the guard must enforce the 100-code-point title cap");
+    assert.match(releaseSh, /registryType !== "npm"/, "the guard must check packages[0].registryType");
+    assert.match(releaseSh, /server\.json violates the MCP Registry schema/, "the guard must fail the release");
   });
 });

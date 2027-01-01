@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The MCP Registry publish for 0.18.0 failed with HTTP 422 (`expected length <= 100`)** -- `server.json`'s
+  description had grown to 140 code points when the 0.18.0 features were added to it. It is now 97 code
+  points: "PostgreSQL MCP: query, batch scripts, schema introspection, TypeScript types, EXPLAIN, DBA
+  health". No tool behavior changed. `release.sh` now checks `server.json` against the registry's field
+  limits (description 1-100 code points, optional title 1-100, name length + pattern, `registryType` npm,
+  npm identifier, stdio transport) in step 3 before anything is written -- so a violation stops the release
+  with the tree still clean, instead of surfacing at step 7 after npm and GitHub have already shipped;
+  `src/release-metadata.test.ts` asserts the same fields on every `npm test`.
+
 ## [0.18.0] - 2027-01-01
 
 ### Added
