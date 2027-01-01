@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { formatPgError, getServerVersionNum, getVersionProbeFailure, PG16, PG18, withSharedClient } from "../api.js";
-import { warningsField } from "./output.js";
+import { capRows, truncatedField, warningsField } from "./output.js";
 
 /**
  * Row shape of the `pg_stat_io` query below. A type alias, not an interface:
@@ -139,6 +139,8 @@ export const ioTools = [
       "(`worker` / `io_uring` / `sync`) explains what `in_flight` can contain: with " +
       "`io_method = sync` there is no asynchronous submission, so the array is legitimately " +
       "empty no matter how much I/O is running.\n" +
+      "`io` and `in_flight` are each capped at `limit` (default 200); when the cap cut rows from " +
+      "either list, `truncated: true` is set -- raise `limit` to see the rest. " +
       "Requires PostgreSQL 16+. Sub-queries that fail (`pg_stat_io` and `pg_aios` are " +
       "permission-gated on some managed providers) append to `_warnings` and set their field " +
       "to null; the rest of the response still returns.",
@@ -205,6 +207,7 @@ export const ioTools = [
           "PostgreSQL 18+ only. Currently-outstanding async I/O. Null (not []) when the fetch was " +
             "refused -- reading a denial as 'nothing outstanding' would point the investigation the wrong way.",
         ),
+      truncated: truncatedField("`io` and/or `in_flight`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -354,7 +357,8 @@ export const ioTools = [
                        + COALESCE(pg_stat_io.extends, 0) + COALESCE(pg_stat_io.hits, 0)) DESC,
                       backend_type, "object", context
              LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
           // pg_aios does not exist before PG18 -- naming it there is a 42P01
           // that would take the whole tool down with it, so the query is not
@@ -384,7 +388,8 @@ export const ioTools = [
                  FROM pg_catalog.pg_aios
                  ORDER BY pid, io_id
                  LIMIT $1`,
-                [limit],
+                // limit + 1 so truncation is MEASURED, not guessed from the row count.
+                [limit + 1],
               )
             : Promise.resolve(null),
           // `io_method` is a PG18 GUC. The two-argument form of
@@ -410,6 +415,14 @@ export const ioTools = [
         if (aiosRes && !aiosRes.ok) warnings.push(`in_flight fetch failed: ${aiosRes.error}`);
         if (methodRes && !methodRes.ok) warnings.push(`io_method fetch failed: ${methodRes.error}`);
 
+        // Both lists were fetched with limit + 1 rows; a longer answer from a
+        // SUCCESSFUL fetch means the cap bit. One flag covers the response.
+        const capList = <Row>(fetched: Row[] | null): { rows: Row[] | null; truncated: boolean } =>
+          fetched === null ? { rows: null, truncated: false } : capRows(fetched, limit);
+        const ioCapped = capList(ioRes.ok ? (ioRes.data ?? []) : null);
+        const aiosCapped = capList(aiosRes?.ok ? (aiosRes.data ?? []) : null);
+        const truncated = ioCapped.truncated || aiosCapped.truncated;
+
         return {
           ok: true,
           data: {
@@ -426,7 +439,7 @@ export const ioTools = [
             // the error value -- a caller seeing [] would conclude the server
             // is idle when it actually refused to answer. The _warnings entry
             // above carries the reason.
-            io: ioRes.ok ? (ioRes.data ?? []) : null,
+            io: ioCapped.rows,
             // PG18+ keys are spread in, so on PG16/17 they are ABSENT from the
             // response rather than null or []. That distinction is the whole
             // point: `in_flight: []` reads as "nothing is stalled", which is a
@@ -442,9 +455,10 @@ export const ioTools = [
                   // here: this tool gets called BECAUSE something is stalling,
                   // so a permission denial that renders as "no in-flight I/O"
                   // would actively point the investigation the wrong way.
-                  in_flight: aiosRes?.ok ? (aiosRes.data ?? []) : null,
+                  in_flight: aiosCapped.rows,
                 }
               : {}),
+            ...(truncated ? { truncated: true } : {}),
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };

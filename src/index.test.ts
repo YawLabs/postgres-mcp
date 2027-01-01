@@ -507,7 +507,7 @@ describe("CLI: MCP stdio handshake with a 2026-07-28 client", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────
-// POSTGRES_REQUIRE_APPROVAL: the opt-in that marks the three state-changing
+// POSTGRES_REQUIRE_APPROVAL: the opt-in that marks the state-changing
 // tools with _meta["anthropic/requiresUserInteraction"] = true. Pinned over
 // the wire because the meta only exists in the tools/list payload -- the unit
 // tests in approval.test.ts cover the parse rule and the set, not the wiring.
@@ -519,7 +519,7 @@ interface ToolMetaResponse {
 }
 
 describe("CLI: POSTGRES_REQUIRE_APPROVAL=1 marks state-changing tools for approval", () => {
-  it("adds _meta.anthropic/requiresUserInteraction to pg_query, pg_explain and pg_kill only", async () => {
+  it("adds _meta.anthropic/requiresUserInteraction to pg_query, pg_batch, pg_explain and pg_kill only", async () => {
     const child = spawnServer({ POSTGRES_REQUIRE_APPROVAL: "1" });
     try {
       const banner = await waitForBanner(child);
@@ -533,7 +533,7 @@ describe("CLI: POSTGRES_REQUIRE_APPROVAL=1 marks state-changing tools for approv
       assert.equal(listed.error, undefined, JSON.stringify(listed.error));
       const tools = listed.result?.tools ?? [];
       const marked = tools.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
-      assert.deepEqual(marked.sort(), ["pg_explain", "pg_kill", "pg_query"]);
+      assert.deepEqual(marked.sort(), ["pg_batch", "pg_explain", "pg_kill", "pg_query"]);
       for (const tool of tools) {
         if (marked.includes(tool.name)) continue;
         assert.equal(tool._meta?.["anthropic/requiresUserInteraction"], undefined, `${tool.name} must not be marked`);
@@ -610,7 +610,7 @@ describe("CLI: POSTGRES_REQUIRE_APPROVAL=1 marks state-changing tools for approv
       assert.equal(listed.error, undefined, JSON.stringify(listed.error));
       const tools = listed.result?.tools ?? [];
       const marked = tools.filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true).map((t) => t.name);
-      assert.deepEqual(marked.sort(), ["pg_explain", "pg_kill", "pg_query"]);
+      assert.deepEqual(marked.sort(), ["pg_batch", "pg_explain", "pg_kill", "pg_query"]);
       for (const tool of tools) {
         if (marked.includes(tool.name)) continue;
         assert.equal(

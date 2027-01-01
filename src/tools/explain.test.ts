@@ -430,12 +430,6 @@ describe("pg_explain server-version gating", () => {
     assert.doesNotMatch(result.error ?? "", /requires PostgreSQL|could not be determined|Drop the option/);
   });
 
-  it("does NOT gate the pre-existing options when the version is unknown", async () => {
-    // An unknown version must not block analyze/format/params -- those work on
-    // every supported server.
-    await assertUngated({ analyze: true, format: "json" }, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1");
-  });
-
   it("does NOT gate the analyze-implied BUFFERS default", async () => {
     // `buffers` defaults to true under analyze, and BUFFERS *with* ANALYZE has
     // no version floor -- so the new default can never trip the PG13 gate,

@@ -6,9 +6,10 @@
  *
  * OPT-IN, and deliberately so: defaulting it on would break every unattended
  * agent that upgrades, on the exact tools whose failure is most disruptive.
- * The set is the README's "Always prompt" class -- the three tools whose
- * `readOnlyHint` is false: pg_query (writes when ALLOW_WRITES=1), pg_explain
- * (analyze: true executes the statement), and pg_kill (changes session state).
+ * The set is the README's "Always prompt" class -- the tools whose
+ * `readOnlyHint` is false: pg_query (writes when ALLOW_WRITES=1), pg_batch
+ * (runs a multi-statement script), pg_explain (analyze: true executes the
+ * statement), and pg_kill (changes session state).
  *
  * The parse rule matches the other on/off opt-ins in this repo: "1" or "true",
  * trimmed, any case. Anything else is NOT enabled and gets one warning on

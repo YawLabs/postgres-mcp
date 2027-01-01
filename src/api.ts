@@ -75,7 +75,65 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
 import { auditQuery } from "./audit.js";
-import { assertReadOnlyStatement, BLOCKED_CODE, GuardError } from "./sql-guard.js";
+import {
+  assertReadOnlyStatement,
+  BLOCKED_CODE,
+  findBlockedFunction,
+  GuardError,
+  leadingKeyword,
+  leadingWords,
+} from "./sql-guard.js";
+
+/**
+ * Temporal type OIDs whose RAW postgres text is handed back to the caller
+ * instead of a JS `Date`.
+ *
+ * node-pg parses `date` (1082) and `timestamp without time zone` (1114) into
+ * JS Date objects, and JSON.stringify then renders them as UTC instants: a
+ * `DATE '2026-03-01'` came back as `"2026-03-01T00:00:00.000Z"` -- or, with a
+ * non-UTC server timezone, shifted to the previous day (`2026-02-28T22:00:00Z`
+ * under +02:00). A calendar date has no time zone and a `timestamp` has no
+ * zone by definition, so converting either through the process's local zone
+ * is a corruption. Their array forms (1182 date[], 1115 timestamp[]) were
+ * parsed element-by-element the same way and need the same treatment.
+ *
+ * `timestamptz` (1184) IS an instant, so it is deliberately left alone.
+ *
+ * Installed on the shared pg-types registry at module load: every connection
+ * this server opens -- pooled clients, the out-of-band terminate connection,
+ * anything through `getPool()` -- resolves its parsers from that one module,
+ * so no per-connection `types` option is needed.
+ */
+export const RAW_TEMPORAL_TYPE_OIDS = {
+  date: 1082,
+  timestamp: 1114,
+  dateArray: 1182,
+  timestampArray: 1115,
+} as const;
+
+/** `pg-types` exposes its array parser as `{ create(source, transform) }`; @types/pg-types types it as a bare function. */
+interface ArrayParserFactory {
+  create(source: string, transform?: (entry: string) => unknown): { parse(): unknown[] };
+}
+
+function installRawTemporalParsers(): void {
+  const raw = (value: string): string => value;
+  // setTypeParser's TypeId is the named-types union, which predates the array
+  // OIDs; the argument is just an OID at runtime.
+  const setParser = (oid: number, parseFn: (value: string) => unknown): void =>
+    (pg.types.setTypeParser as (id: number, fn: (value: string) => unknown) => void)(oid, parseFn);
+  setParser(RAW_TEMPORAL_TYPE_OIDS.date, raw);
+  setParser(RAW_TEMPORAL_TYPE_OIDS.timestamp, raw);
+  const arrayParser = pg.types.arrayParser as unknown as ArrayParserFactory;
+  // postgres-array already turns the unquoted `NULL` element into null before
+  // calling the transform, and a NULL array itself never reaches a parser.
+  const rawArray = (value: string): unknown[] | null =>
+    value === null ? null : arrayParser.create(value, raw).parse();
+  setParser(RAW_TEMPORAL_TYPE_OIDS.dateArray, rawArray);
+  setParser(RAW_TEMPORAL_TYPE_OIDS.timestampArray, rawArray);
+}
+
+installRawTemporalParsers();
 
 // The audit sink is NOT opened here. index.ts calls initAudit() on its
 // server-start path, after the `version` / usage subcommands have exited:
@@ -680,11 +738,34 @@ export interface QueryResult {
   command?: string;
   truncated?: boolean;
   /**
+   * True when the call ran inside a transaction that was rolled back rather
+   * than committed: `pg_query` with `dry_run: true` and the `rollback` /
+   * `dry_run` modes of `pg_batch`. Absent on every normal call.
+   */
+  rolled_back?: boolean;
+  /** Human-readable note, present only alongside `rolled_back: true`. */
+  note?: string;
+  /**
+   * Present only when the caller asked for a lower `max_rows` or `timeout_ms`
+   * than the server allows, and the request was clamped to the configured cap.
+   * `max_rows` / `timeout_ms` are the values ACTUALLY applied; `requested_*`
+   * are what the caller asked for.
+   */
+  limits?: QueryLimits;
+  /**
    * Present only when two or more result columns share a name. `rows` are
    * objects keyed by column name, so each row then holds only the LAST such
    * column while `fields` still lists them all; see {@link toQueryResult}.
    */
   _warnings?: string[];
+}
+
+/** What {@link QueryResult.limits} carries when a per-call limit was clamped. */
+export interface QueryLimits {
+  max_rows?: number;
+  requested_max_rows?: number;
+  timeout_ms?: number;
+  requested_timeout_ms?: number;
 }
 
 // pg_type oid -> typname. Bootstrapped on first user query, then miss-filled
@@ -856,9 +937,14 @@ export function formatPgError(err: unknown, sql?: string, readOnlyTransaction = 
 
   // SQLSTATE 25001: the statement refuses to run inside a transaction block
   // (VACUUM, CREATE INDEX CONCURRENTLY, CREATE DATABASE, ALTER SYSTEM, ...).
-  // Every user-SQL runner here opens one, ALLOW_WRITES or not, so no retry
-  // through this server can succeed; say so instead of leaving the raw error.
-  if (errObj.code === "25001") parts.push(`-- ${NO_TRANSACTION_BLOCK_HINT}`);
+  // The single-statement runners always open one, ALLOW_WRITES or not. The
+  // hint closes with the one route that CAN run such a statement: pg_batch's
+  // autocommit mode, under ALLOW_WRITES.
+  if (errObj.code === "25001") {
+    parts.push(
+      `-- ${NO_TRANSACTION_BLOCK_HINT} To run it through this server, use \`pg_batch\` with mode autocommit (requires ALLOW_WRITES=1).`,
+    );
+  }
 
   // Read-only enforcement: postgres returns SQLSTATE 25006 for writes inside
   // a READ ONLY transaction. Rewrite that to something the LLM can act on --
@@ -1090,15 +1176,18 @@ async function auditUserStatement<T extends { result: pg.QueryResult }>(
   sql: string,
   params: unknown[],
   run: () => Promise<T>,
+  rowCountOf: (outcome: T) => number | null = ({ result }) => result.rowCount ?? result.rows.length,
 ): Promise<T> {
   return auditQuery(
     { source: "user", sql, paramCount: params.length },
     run,
-    // Rows as postgres reported them: the affected-row count on the
+    // Default: rows as postgres reported them: the affected-row count on the
     // direct-exec path, and on the cursor path the bounded FETCH count
     // (maxRows + 1 at most) -- the true total is unknowable there by design,
-    // exactly as QueryResult.rowCount documents.
-    ({ result }) => result.rowCount ?? result.rows.length,
+    // exactly as QueryResult.rowCount documents. A dry run passes its own
+    // accessor: its transaction is rolled back, so the rows it reports are
+    // not rows postgres wrote.
+    rowCountOf,
   );
 }
 
@@ -1908,6 +1997,61 @@ async function finishTransaction(
 }
 
 /**
+ * The effective limits one user-SQL call runs under, after applying the
+ * per-call `max_rows` / `timeout_ms` requests on top of the environment caps.
+ * `limits` is the `QueryResult.limits` payload: present only when a request
+ * was CLAMPED, so a caller that got what it asked for sees no extra field.
+ */
+interface EffectiveLimits {
+  maxRows: number;
+  /** Per-call statement_timeout to install in the transaction, or undefined to leave the env setting. */
+  localStatementTimeoutMs: number | undefined;
+  limits: QueryLimits | undefined;
+}
+
+/**
+ * Resolve one call's `max_rows` / `timeout_ms` against the configured caps.
+ * Both may only LOWER the effective limit: a request above `POSTGRES_MAX_ROWS`
+ * or the configured statement timeout is clamped to the cap and reported in
+ * `limits`, never rejected and never able to raise the server's own ceiling.
+ */
+function effectiveLimits(requested: { max_rows?: number; timeout_ms?: number } | undefined): EffectiveLimits {
+  const envMaxRows = getMaxRows();
+  const envTimeoutMs = getStatementTimeoutMs();
+  const limits: QueryLimits = {};
+  // The Zod schemas already reject a non-positive or fractional value; a
+  // direct caller (tests, library use) bypasses them, and `timeout_ms: 0`
+  // would mean NO timeout in postgres while `max_rows: 0` would truncate
+  // every result to nothing. Only a positive integer request is honoured.
+  const positiveInt = (value: number | undefined): number | undefined =>
+    value !== undefined && Number.isInteger(value) && value >= 1 ? value : undefined;
+  const reqMax = positiveInt(requested?.max_rows);
+  const maxRows = reqMax !== undefined && reqMax < envMaxRows ? reqMax : envMaxRows;
+  if (reqMax !== undefined && reqMax > envMaxRows) {
+    limits.max_rows = maxRows;
+    limits.requested_max_rows = reqMax;
+  }
+  const reqTimeout = positiveInt(requested?.timeout_ms);
+  // GUC ceiling (2^31-1 ms) as well as the env value: anything above either
+  // would make SET LOCAL raise out_of_range (22023) instead of running.
+  const timeoutCap = Math.min(envTimeoutMs, MAX_LIMIT_VALUE);
+  let localStatementTimeoutMs: number | undefined;
+  if (reqTimeout !== undefined) {
+    if (reqTimeout > timeoutCap) {
+      limits.timeout_ms = timeoutCap;
+      limits.requested_timeout_ms = reqTimeout;
+    } else {
+      localStatementTimeoutMs = reqTimeout;
+    }
+  }
+  return {
+    maxRows,
+    localStatementTimeoutMs,
+    limits: Object.keys(limits).length > 0 ? limits : undefined,
+  };
+}
+
+/**
  * The shared body of {@link runReadOnly} and {@link runReadWriteRollback}:
  * open the transaction, run the hooks and the user SQL inside it, end it, and
  * only THEN resolve type names -- the pg_type read is a catalog query that
@@ -1930,7 +2074,7 @@ async function runUserSqlInTransaction(
   readOnly: boolean,
   options: RunUserSqlOptions = {},
 ): Promise<ApiResponse<QueryResult>> {
-  const maxRows = getMaxRows();
+  const { maxRows, localStatementTimeoutMs, limits } = effectiveLimits(options);
   const maxBytes = getMaxResultBytes();
   const state = { began: false, hookSavepoint: false };
   // Assigned inside the audited span, so it is still undefined when the pool
@@ -1955,6 +2099,12 @@ async function runUserSqlInTransaction(
       return runGuarded(checkout, async (guard) => {
         await client.query(begin);
         state.began = true;
+        // Per-call timeout: SET LOCAL is transaction-scoped, so it dies with
+        // the ROLLBACK this path always ends with and never reaches the pool's
+        // next borrower. Applied before any user SQL is sent.
+        if (localStatementTimeoutMs !== undefined) {
+          await client.query(`SET LOCAL statement_timeout = ${localStatementTimeoutMs}`);
+        }
         // When the statement contains a backslash, the same round trip also
         // returns the session's standard_conforming_strings, and a session with
         // it off is refused before the user's SQL is sent -- on EVERY path, not
@@ -1996,7 +2146,10 @@ async function runUserSqlInTransaction(
     // A checkout whose connection is gone cannot answer the catalog read; any
     // pooled connection can.
     const typeNames = await safeResolveTypeNames(finished.connectionEnded ? getPool() : client, outcome.result.fields);
-    return { ok: true, data: toQueryResult(outcome.result, maxRows, typeNames, outcome.viaCursor) };
+    return {
+      ok: true,
+      data: { ...toQueryResult(outcome.result, maxRows, typeNames, outcome.viaCursor), ...(limits ? { limits } : {}) },
+    };
   } finally {
     release(finished.discard);
   }
@@ -2017,6 +2170,14 @@ export interface RunUserSqlOptions {
    * byte cap. Any other failure is returned as it is.
    */
   planUnboundPlaceholders?: boolean;
+  /** Per-call row cap. Only lowers POSTGRES_MAX_ROWS; a higher value is clamped and reported in `limits`. */
+  max_rows?: number;
+  /**
+   * Per-call statement timeout in ms, installed with `SET LOCAL statement_timeout`.
+   * Only lowers POSTGRES_STATEMENT_TIMEOUT_MS; a higher value is clamped and
+   * reported in `limits`. The client-side wall-clock deadline still applies.
+   */
+  timeout_ms?: number;
 }
 
 /**
@@ -2043,6 +2204,18 @@ export async function runReadOnly(
   return runUserSqlInTransaction("BEGIN READ ONLY", sql, params, hooks, true, options);
 }
 
+/** The refusal every write-gated runner returns when ALLOW_WRITES is off. */
+const WRITES_DISABLED_ERROR =
+  "Write blocked: ALLOW_WRITES is not set. Set ALLOW_WRITES=1 in the MCP server env to enable DML/DDL.";
+
+/** Per-call options shared by {@link runReadWrite} and {@link runReadWriteRollback}. */
+export interface RunWriteOptions {
+  /** Per-call row cap. Only lowers POSTGRES_MAX_ROWS; a higher value is clamped and reported in `limits`. */
+  max_rows?: number;
+  /** Per-call statement timeout in ms (SET LOCAL). Only lowers POSTGRES_STATEMENT_TIMEOUT_MS. */
+  timeout_ms?: number;
+}
+
 /**
  * Run user-provided SQL in a read-write transaction. Requires ALLOW_WRITES=1.
  *
@@ -2055,14 +2228,13 @@ export async function runReadOnly(
  * happened, and a failure there (a deferred constraint's 23503, a 40001) has
  * to be the statement's `ok: false` line, not follow an `ok: true` one.
  */
-export async function runReadWrite(sql: string, params: unknown[] = []): Promise<ApiResponse<QueryResult>> {
-  if (!isWritesAllowed()) {
-    return {
-      ok: false,
-      error: "Write blocked: ALLOW_WRITES is not set. Set ALLOW_WRITES=1 in the MCP server env to enable DML/DDL.",
-    };
-  }
-  const maxRows = getMaxRows();
+export async function runReadWrite(
+  sql: string,
+  params: unknown[] = [],
+  options: RunWriteOptions = {},
+): Promise<ApiResponse<QueryResult>> {
+  if (!isWritesAllowed()) return { ok: false, error: WRITES_DISABLED_ERROR };
+  const { maxRows, localStatementTimeoutMs, limits } = effectiveLimits(options);
   const maxBytes = getMaxResultBytes();
   // Assigned inside the audited span (see runUserSqlInTransaction), so a
   // refused connection leaves it undefined: nothing to roll back or release.
@@ -2079,6 +2251,9 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
       const { client } = checkout;
       const bounded = await runGuarded(checkout, async (guard) => {
         await client.query("BEGIN");
+        if (localStatementTimeoutMs !== undefined) {
+          await client.query(`SET LOCAL statement_timeout = ${localStatementTimeoutMs}`);
+        }
         // No statement scan runs on this path (ALLOW_WRITES), so there is no
         // scanner-vs-server disagreement to guard against here.
         await guard.identifyBackend();
@@ -2091,7 +2266,10 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
       return { client, ...bounded };
     });
     const typeNames = await safeResolveTypeNames(client, result.fields);
-    return { ok: true, data: toQueryResult(result, maxRows, typeNames, viaCursor) };
+    return {
+      ok: true,
+      data: { ...toQueryResult(result, maxRows, typeNames, viaCursor), ...(limits ? { limits } : {}) },
+    };
   } catch (err) {
     if (err instanceof StatementAbortError) {
       if (err.neverSent) neverSent = true;
@@ -2117,23 +2295,33 @@ export async function runReadWrite(sql: string, params: unknown[] = []): Promise
 
 /**
  * Run SQL in a read-write transaction that always rolls back. Used by
- * EXPLAIN ANALYZE on write statements: postgres needs the write to execute
- * so ANALYZE can report actual row counts and timing, but the user asked
- * for a plan - not to commit the mutation. Requires ALLOW_WRITES=1 because
- * we still need to lift the READ ONLY guard to let the write run at all.
+ * EXPLAIN ANALYZE on write statements AND by `pg_query` with `dry_run: true`:
+ * postgres needs the write to execute so ANALYZE can report actual row counts
+ * and timing (or so the dry run can return the rows / affected count), but
+ * nothing may be committed. Requires ALLOW_WRITES=1 because we still need to
+ * lift the READ ONLY guard to let the write run at all.
+ *
+ * `dryRunReport` attaches `rolled_back: true` and a `note` saying nothing was
+ * committed. EXPLAIN ANALYZE does not set it: its result is a plan, not the
+ * statement's own outcome.
  */
 export async function runReadWriteRollback(
   sql: string,
   params: unknown[] = [],
   hooks: RunHooks = {},
+  options: RunWriteOptions & { dryRunReport?: boolean } = {},
 ): Promise<ApiResponse<QueryResult>> {
-  if (!isWritesAllowed()) {
-    return {
-      ok: false,
-      error: "Write blocked: ALLOW_WRITES is not set. Set ALLOW_WRITES=1 in the MCP server env to enable DML/DDL.",
-    };
-  }
-  return runUserSqlInTransaction("BEGIN", sql, params, hooks, false);
+  if (!isWritesAllowed()) return { ok: false, error: WRITES_DISABLED_ERROR };
+  const res = await runUserSqlInTransaction("BEGIN", sql, params, hooks, false, options);
+  if (!options.dryRunReport || !res.ok || !res.data) return res;
+  return {
+    ...res,
+    data: {
+      ...res.data,
+      rolled_back: true,
+      note: "dry_run: the statement ran inside a transaction that was always rolled back; nothing was committed.",
+    },
+  };
 }
 
 /**
@@ -2158,6 +2346,527 @@ export async function runInternal<T extends pg.QueryResultRow = pg.QueryResultRo
   } catch (err) {
     return { ok: false, error: formatPgError(err) };
   }
+}
+
+// ─── pg_batch: multi-statement scripts ───────────────────────────────────
+
+/** How {@link runBatch} treats the script it was given. */
+export type BatchMode = "commit" | "rollback" | "autocommit";
+
+/** One statement's outcome inside a `pg_batch` call. */
+export interface BatchStatementResult {
+  /** 0-based position of the statement in the script. */
+  index: number;
+  /** The statement's first keyword, uppercased (`SELECT`, `CREATE`, ...); `UNKNOWN` when it starts with something else. */
+  verb: string;
+  /**
+   * Postgres command tag, present only on the direct-exec path. Absent when
+   * the statement ran on the cursor path: there the driver's tag is the FETCH,
+   * the same reason QueryResult.command is omitted there.
+   */
+  command?: string;
+  /** Rows AFFECTED for DML (never rewritten for truncation), rows returned on the cursor path. */
+  rowCount: number | null;
+  /** Returned rows, capped at the effective max_rows. Empty for non-row statements. */
+  rows: Record<string, unknown>[];
+  fields: { name: string; dataTypeID: number; dataTypeName?: string }[];
+  /** Present and true only when the statement's rows hit the effective max_rows cap. */
+  truncated?: boolean;
+  /** Present only for an autocommit statement that was committed: the statement ran outside a transaction. */
+  committed?: boolean;
+  _warnings?: string[];
+}
+
+// ─── splitter / runner ───────────────────────────────────────────────────
+
+/** What one statement in a batch came out as: the result, or postgres's refusal. */
+interface BatchOutcome {
+  result?: pg.QueryResult;
+  viaCursor?: boolean;
+  error?: string;
+}
+
+/** The `pg_batch` response payload. */
+export interface BatchResult {
+  mode: BatchMode;
+  /** True for the rollback mode: the transaction was rolled back, nothing committed. */
+  rolled_back: boolean;
+  note: string;
+  /** Statements the splitter found in the script, IN ORDER. */
+  statements: BatchStatementResult[];
+  /** Position, text and error of the first statement that failed. Present only on failure (never null/absent-as-success). */
+  failed?: { index: number; sql: string; error: string };
+  /** Autocommit only: indices of statements that already committed. Present in autocommit mode even on success. */
+  committed?: number[];
+  /** Present only when a per-call limit was clamped to the configured cap. */
+  limits?: QueryLimits;
+}
+
+/**
+ * Split a SQL script into its top-level statements, on the same lexical rules
+ * PostgreSQL uses. NOT a parser: it only needs to find the semicolons that
+ * end a statement, so it must skip over everything that can CONTAIN one:
+ *
+ *   - `'...'` string literals (with `''` escapes), `E'...'` (with `\'`),
+ *     `U&'...'`, `B'...'`, `X'...'`, `N'...'`
+ *   - `"..."` quoted identifiers (with `""` escapes) and `U&"..."` identifiers
+ *   - `$$...$$` and `$tag$...$tag$` dollar-quoted bodies -- the shape PL/pgSQL
+ *     function bodies use; `$1` is a parameter, not a tag
+ *   - `-- ...` line comments and slash-star ... star-slash block comments,
+ *     which NEST in PostgreSQL
+ *   - parentheses, so a `;` inside `CREATE RULE ... DO (a; b)` is not a split
+ *
+ * Entries that are empty after trimming (a trailing `;`, repeated `;`, a
+ * script that is only comments) are dropped. Returned text is trimmed.
+ */
+export function splitSqlStatements(sql: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let i = 0;
+  const push = (end: number): void => {
+    const text = sql.slice(start, end).trim();
+    // A slice that is only whitespace or comments is not a statement (postgres
+    // reads it as an empty query), so drop it.
+    if (text !== "" && hasSqlContent(text)) out.push(text);
+  };
+  const isIdentStart = (ch: string | undefined): boolean =>
+    ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch >= "\u0080");
+  const isIdentPart = (ch: string | undefined): boolean =>
+    isIdentStart(ch) || (ch !== undefined && ch >= "0" && ch <= "9") || ch === "$";
+  const skipQuoted = (from: number, quote: string, backslash: boolean): number => {
+    let j = from;
+    while (j < sql.length) {
+      if (backslash && sql[j] === "\\") {
+        j += 2;
+      } else if (sql[j] === quote) {
+        if (sql[j + 1] === quote) j += 2;
+        else return j + 1;
+      } else {
+        j++;
+      }
+    }
+    return j;
+  };
+  const dollarTag = (at: number): string | null => {
+    let j = at + 1;
+    const first = sql[j];
+    if (first !== "$") {
+      if (!isIdentStart(first)) return null;
+      while (j < sql.length && sql[j] !== "$" && isIdentPart(sql[j])) j++;
+      if (sql[j] !== "$") return null;
+    }
+    return sql.slice(at, j + 1);
+  };
+  while (i < sql.length) {
+    const ch = sql[i] as string;
+    if (ch === "'") {
+      i = skipQuoted(i + 1, "'", false);
+    } else if (ch === '"') {
+      i = skipQuoted(i + 1, '"', false);
+    } else if (ch === "$") {
+      // A `$` after an identifier character is part of the identifier (`a$b$c`
+      // is a legal postgres name), not a dollar-quote opener: the tag form is
+      // only legal where a token can start.
+      const tag = isIdentPart(sql[i - 1]) ? null : dollarTag(i);
+      if (tag === null) {
+        i++; // a $1 parameter, a $ in an identifier, or a stray dollar
+      } else {
+        const close = sql.indexOf(tag, i + tag.length);
+        i = close === -1 ? sql.length : close + tag.length;
+      }
+    } else if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n" && sql[i] !== "\r") i++;
+    } else if (ch === "/" && sql[i + 1] === "*") {
+      let nest = 1;
+      i += 2;
+      while (i < sql.length && nest > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          nest++;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          nest--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+    } else if (
+      ch === "e" ||
+      ch === "E" ||
+      ch === "b" ||
+      ch === "B" ||
+      ch === "x" ||
+      ch === "X" ||
+      ch === "n" ||
+      ch === "N"
+    ) {
+      // Prefix forms: E'...' (backslash escapes), B'...' / X'...' / N'...'
+      // (plain quotes). Only when the prefix is a whole token.
+      if (sql[i + 1] === "'" && !isIdentPart(sql[i - 1])) {
+        i = skipQuoted(i + 2, "'", ch === "e" || ch === "E");
+      } else {
+        i++;
+      }
+    } else if ((ch === "u" || ch === "U") && sql[i + 1] === "&" && !isIdentPart(sql[i - 1])) {
+      // U&'...' (string) and U&"..." (identifier): backslash escapes inside.
+      if (sql[i + 2] === "'") {
+        i = skipQuoted(i + 3, "'", true);
+      } else if (sql[i + 2] === '"') {
+        i = skipQuoted(i + 3, '"', true);
+      } else {
+        i++;
+      }
+    } else {
+      if (ch === "(") depth++;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === ";" && depth === 0) {
+        push(i);
+        start = i + 1;
+      }
+      i++;
+    }
+  }
+  push(sql.length);
+  return out;
+}
+
+/** True when a trimmed statement slice has anything besides whitespace and comments. */
+function hasSqlContent(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i++;
+    } else if (ch === "-" && text[i + 1] === "-") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i++;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      let nest = 1;
+      i += 2;
+      while (i < text.length && nest > 0) {
+        if (text[i] === "/" && text[i + 1] === "*") {
+          nest++;
+          i += 2;
+        } else if (text[i] === "*" && text[i + 1] === "/") {
+          nest--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True for `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] name` -- the only
+ * spellings postgres accepts (measured on PG 19: `ROLLBACK AND CHAIN TO s1` is
+ * a syntax error, so the `AND CHAIN` form is NOT listed here). These do not
+ * end the transaction, so `pg_batch` allows them; a bare `ROLLBACK` is refused.
+ * Tokenized through the guard's trivia skipper, not a regex on raw text: a
+ * regex anchored `^ROLLBACK` refused `/* c *\/ ROLLBACK TO SAVEPOINT s1`, which
+ * postgres accepts.
+ */
+function isRollbackToSavepoint(stmt: string): boolean {
+  const w = leadingWords(stmt, 3);
+  return w[0] === "ROLLBACK" && (w[1] === "TO" || ((w[1] === "WORK" || w[1] === "TRANSACTION") && w[2] === "TO"));
+}
+
+/**
+ * Run a multi-statement script. `pg_batch`'s backend.
+ *
+ * Gating: a batch is a write tool even when every statement happens to be a
+ * SELECT -- it opens a write transaction or runs statements outside one -- so
+ * ALLOW_WRITES is required and the refusal is the same one `pg_query`'s write
+ * path returns (`WRITES_DISABLED_ERROR`). With writes enabled the single
+ * `pg_query` write path applies no statement scan, and neither do `commit`
+ * and `autocommit` here: the splitter sends each entry as ONE statement on the
+ * extended protocol, so a stacked `COMMIT; DROP ...` cannot hide inside one.
+ * `rollback` is the preview mode and gets the same extra guard `pg_explain`
+ * applies to EXPLAIN ANALYZE with writes enabled: `findBlockedFunction` per
+ * statement, so a function whose effect lands outside the transaction
+ * (`dblink*`, `pg_terminate_backend`, `set_config`, ...) is refused before it
+ * runs rather than merely uncommitted.
+ *
+ * Modes:
+ *   - `commit`: one explicit BEGIN ... COMMIT. The first error rolls the whole
+ *     script back. Statements that already ran keep their results in
+ *     `statements`; the failure's index + text + error go in `failed`.
+ *   - `rollback`: the same, but ends in ROLLBACK instead of COMMIT. Nothing is
+ *     committed; rows come back so a migration can be previewed.
+ *   - `autocommit`: each statement runs on its own, outside any transaction
+ *     block, so VACUUM / CREATE INDEX CONCURRENTLY work. On the first failure
+ *     nothing after it runs; `committed` lists the indices that already ran
+ *     and cannot be undone.
+ *
+ * Limits: the whole call runs under ONE StatementGuard (the wall-clock deadline
+ * and the socket byte cap cover the script in total), the effective max_rows
+ * caps each statement's returned rows, and `timeout_ms` is applied per
+ * statement: `SET LOCAL statement_timeout` inside the transaction for
+ * commit/rollback, and a session `SET statement_timeout` (restored afterwards,
+ * and again by the closing DISCARD ALL) for autocommit, which has no
+ * transaction to scope it to.
+ */
+export async function runBatch(
+  sql: string,
+  mode: BatchMode,
+  options: RunWriteOptions = {},
+): Promise<ApiResponse<BatchResult>> {
+  if (!isWritesAllowed()) return { ok: false, error: WRITES_DISABLED_ERROR };
+  const statements = splitSqlStatements(sql);
+  if (statements.length === 0) {
+    return {
+      ok: false,
+      error: "No SQL statements found: the script is empty or contains only whitespace, semicolons and comments.",
+    };
+  }
+  if (mode === "rollback") {
+    for (const stmt of statements) {
+      const fn = findBlockedFunction(stmt);
+      if (fn !== null) {
+        return {
+          ok: false,
+          error: formatPgError(
+            new GuardError(
+              `Blocked in rollback mode: \`${fn}\` acts outside the transaction or runs SQL from text, so a ` +
+                "rollback would not undo it. Remove the call, or run the script in commit mode if you really " +
+                "need it (the ALLOW_WRITES role is the real boundary).",
+              BLOCKED_CODE,
+            ),
+          ),
+        };
+      }
+    }
+  }
+  // BEGIN / START TRANSACTION is refused in EVERY mode. In autocommit it
+  // opens a transaction the batch does not own: the statements after it ran
+  // inside that transaction, the pooled connection was then discarded (DISCARD
+  // ALL cannot run inside a transaction block) and its work rolled back --
+  // measured on PG 19: `BEGIN; CREATE TABLE t ...; INSERT ...` reported
+  // ok:true with every statement `committed: true` while `t` did not exist.
+  // commit/rollback already own the transaction, so an inner BEGIN there is
+  // incoherent with the COMMIT refusal below.
+  for (const stmt of statements) {
+    const keyword = leadingKeyword(stmt);
+    const beginsTransaction =
+      keyword === "BEGIN" || (keyword === "START" && leadingWords(stmt, 2)[1] === "TRANSACTION");
+    if (!beginsTransaction) continue;
+    const label = keyword === "START" ? "START TRANSACTION" : "BEGIN";
+    return {
+      ok: false,
+      error: formatPgError(
+        new GuardError(
+          mode === "autocommit"
+            ? '`pg_batch` mode "autocommit" runs each statement outside a transaction block, so a script ' +
+                `containing \`${label}\` is refused: it would open a transaction the batch does not own, ` +
+                "and its work is rolled back when the connection resets -- the script would report success " +
+                'for rows that never persisted. Remove it, or use mode "commit" to run the whole script ' +
+                "in one transaction."
+            : `\`pg_batch\` mode "${mode}" owns the transaction, so a script containing \`${label}\` is ` +
+                "refused: the whole script already runs inside one transaction. Remove it (the mode commits " +
+                "or rolls back for you).",
+          BLOCKED_CODE,
+        ),
+      ),
+    };
+  }
+  // commit / rollback modes own the transaction: a statement that ENDS it
+  // would let everything after it run in autocommit (or in a new, unmanaged
+  // transaction), so rollback-on-error could no longer be promised. `ROLLBACK
+  // TO SAVEPOINT` is fine -- postgres keeps the transaction open -- so only a
+  // bare ROLLBACK (no `TO`) is refused.
+  if (mode !== "autocommit") {
+    for (const stmt of statements) {
+      const keyword = leadingKeyword(stmt);
+      const endsTransaction =
+        keyword === "COMMIT" || keyword === "END" || keyword === "ABORT" || keyword === "ROLLBACK";
+      if (endsTransaction && !isRollbackToSavepoint(stmt)) {
+        return {
+          ok: false,
+          error: formatPgError(
+            new GuardError(
+              `\`pg_batch\` mode "${mode}" owns the transaction, so a script containing \`${keyword}\` is refused: ` +
+                "it would end the batch's transaction mid-script. Remove it (the mode commits or rolls back for " +
+                "you), or use mode autocommit, which runs each statement on its own.",
+              BLOCKED_CODE,
+            ),
+          ),
+        };
+      }
+    }
+  }
+  const { maxRows, localStatementTimeoutMs, limits } = effectiveLimits(options);
+  const maxBytes = getMaxResultBytes();
+  const inTransaction = mode !== "autocommit";
+  const rolledBack = mode === "rollback";
+  const restoreTimeout = !inTransaction && localStatementTimeoutMs !== undefined;
+
+  // One audit line for the whole script. `rows` reports the number of
+  // statements that completed, since a batch has no single result row count.
+  return auditQuery(
+    { source: "user", sql, paramCount: 0 },
+    async (): Promise<ApiResponse<BatchResult>> => {
+      // Assigned inside the span so a refused connection leaves it undefined.
+      let checkout: Checkout | undefined;
+      let discard: Error | undefined;
+      let neverSent = false;
+      const outcomes: BatchOutcome[] = statements.map(() => ({}));
+      let failure: { index: number; error: string } | undefined;
+      let typeNames: Record<string, string> = {};
+      let aborted: StatementAbortError | undefined;
+      try {
+        if (currentRequestSignal()?.aborted === true) throw preSendCancelError();
+        checkout = await acquireClient();
+        const { client } = checkout;
+        await runGuarded(checkout, async (guard) => {
+          await guard.identifyBackend(rolledBack && needsStringSettingCheck(sql));
+          guard.limitResultBytes(maxBytes);
+          if (restoreTimeout) await client.query(`SET statement_timeout = ${localStatementTimeoutMs}`);
+          try {
+            if (inTransaction) {
+              await client.query("BEGIN");
+              if (localStatementTimeoutMs !== undefined) {
+                await client.query(`SET LOCAL statement_timeout = ${localStatementTimeoutMs}`);
+              }
+              for (let i = 0; i < statements.length; i++) {
+                try {
+                  const bounded = await runUserQueryBounded(client, statements[i] as string, [], maxRows, {
+                    // A committing statement runs to completion before COMMIT,
+                    // so a truncated cursor result must finish it server-side.
+                    completeStatement: !rolledBack,
+                  });
+                  outcomes[i] = { result: bounded.result, viaCursor: bounded.viaCursor };
+                } catch (err) {
+                  const error = formatPgError(err, statements[i]);
+                  outcomes[i] = { error };
+                  failure = { index: i, error };
+                  break; // the transaction is aborted; ROLLBACK ends it below
+                }
+              }
+              await client.query(failure === undefined && !rolledBack ? "COMMIT" : "ROLLBACK");
+              return;
+            }
+            // autocommit: no transaction block, so each statement commits (or
+            // fails) on its own and the connection stays usable after a
+            // statement-level error.
+            for (let i = 0; i < statements.length; i++) {
+              try {
+                const direct = await client.query({
+                  text: statements[i] as string,
+                  values: [],
+                  queryMode: "extended",
+                } as UserQueryConfig);
+                outcomes[i] = { result: direct, viaCursor: false };
+              } catch (err) {
+                const error = formatPgError(err, statements[i]);
+                outcomes[i] = { error };
+                failure = { index: i, error };
+                break;
+              }
+            }
+          } finally {
+            if (restoreTimeout) {
+              try {
+                await client.query(`SET statement_timeout = ${getStatementTimeoutMs()}`);
+              } catch {
+                // Dead socket or aborted session: the discard in the outer
+                // finally (and the pool's discard) is what matters then.
+              }
+            }
+          }
+        });
+      } catch (err) {
+        aborted = err instanceof StatementAbortError ? err : undefined;
+        if (aborted) {
+          if (aborted.neverSent) neverSent = true;
+          else discard = aborted;
+        } else if (checkout !== undefined) {
+          try {
+            await checkout.client.query("ROLLBACK");
+          } catch {
+            // Best effort: no open transaction in autocommit mode.
+          }
+        }
+        const base = formatPgError(err, failure !== undefined ? statements[failure.index] : sql);
+        const committedPrefix = !inTransaction ? completedIndices(outcomes) : [];
+        const error =
+          committedPrefix.length > 0
+            ? `${base} (autocommit: statements ${committedPrefix.join(", ")} had already committed and are not rolled back)`
+            : base;
+        if (checkout !== undefined) {
+          if (!neverSent) discard ??= await resetSession(checkout.client);
+          checkout.release(discard);
+        }
+        return { ok: false, error };
+      }
+      if (checkout === undefined) return { ok: false, error: "no connection" };
+      const { client, release } = checkout;
+      discard ??= await resetSession(client);
+      try {
+        const allFields = outcomes.flatMap((o) => o.result?.fields ?? []);
+        if (allFields.length > 0) typeNames = await safeResolveTypeNames(client, allFields);
+      } finally {
+        release(discard);
+      }
+      const results: BatchStatementResult[] = [];
+      for (let i = 0; i < statements.length; i++) {
+        const o = outcomes[i] as BatchOutcome;
+        if (o.result === undefined) continue;
+        const q = toQueryResult(o.result, maxRows, typeNames, o.viaCursor ?? false);
+        results.push({
+          index: i,
+          verb: leadingKeyword(statements[i] as string) ?? "UNKNOWN",
+          ...(q.command !== undefined ? { command: q.command } : {}),
+          rowCount: q.rowCount,
+          rows: q.rows,
+          fields: q.fields,
+          ...(q.truncated ? { truncated: true } : {}),
+          ...(!inTransaction ? { committed: true } : {}),
+          ...(q._warnings ? { _warnings: q._warnings } : {}),
+        });
+      }
+      const committed = !inTransaction ? results.map((r) => r.index) : undefined;
+      // commit mode rolls the transaction back when a statement fails, so the
+      // report must say so: `rolled_back` is true and the note names the
+      // failure rather than claiming the script committed.
+      const failedIndex = failure?.index;
+      const rolledBackBecauseFailure = !rolledBack && inTransaction && failedIndex !== undefined;
+      const didRollBack = rolledBack || rolledBackBecauseFailure;
+      return {
+        ok: true,
+        data: {
+          mode,
+          rolled_back: didRollBack,
+          note: rolledBack
+            ? "rollback: every statement ran inside one transaction that was rolled back; nothing was committed."
+            : rolledBackBecauseFailure
+              ? `commit: statement ${failedIndex} failed, so the transaction was rolled back; nothing was committed.`
+              : inTransaction
+                ? "commit: every statement ran inside one transaction that was committed."
+                : "autocommit: each statement ran on its own, outside any transaction block, and committed as it went.",
+          statements: results,
+          ...(failure !== undefined
+            ? { failed: { index: failure.index, sql: statements[failure.index] as string, error: failure.error } }
+            : {}),
+          ...(committed !== undefined ? { committed } : {}),
+          ...(limits ? { limits } : {}),
+        },
+      };
+    },
+    (res) => (res.ok && res.data ? res.data.statements.length : null),
+  );
+}
+
+/** Indices of outcomes that completed (a result, no error) -- autocommit's committed list. */
+function completedIndices(outcomes: BatchOutcome[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < outcomes.length; i++) if (outcomes[i]?.result !== undefined) out.push(i);
+  return out;
 }
 
 /**

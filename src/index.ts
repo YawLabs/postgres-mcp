@@ -10,6 +10,7 @@ import { wrapToolHandler } from "./mcp-wrapper.js";
 import { runRolePreflight } from "./preflight.js";
 import { activityTools } from "./tools/activity.js";
 import { adminTools } from "./tools/admin.js";
+import { batchTools } from "./tools/batch.js";
 import { explainTools } from "./tools/explain.js";
 import { healthTools } from "./tools/health.js";
 import { indexAdvisorTools } from "./tools/index-advisor.js";
@@ -19,6 +20,7 @@ import { schemaTools } from "./tools/schemas.js";
 import { serverStatsTools } from "./tools/server-stats.js";
 import { settingsTools } from "./tools/settings.js";
 import { statsTools } from "./tools/stats.js";
+import { typecodegenTools } from "./tools/typecodegen.js";
 
 // Injected at build time by esbuild; falls back to reading package.json for tsc builds.
 declare const __VERSION__: string | undefined;
@@ -137,6 +139,7 @@ initAudit();
 
 const allTools = [
   ...queryTools,
+  ...batchTools,
   ...schemaTools,
   ...explainTools,
   ...indexAdvisorTools,
@@ -147,6 +150,7 @@ const allTools = [
   ...settingsTools,
   ...activityTools,
   ...serverStatsTools,
+  ...typecodegenTools,
 ];
 
 /**

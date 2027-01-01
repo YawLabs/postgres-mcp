@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import { approvalWarning, buildToolMeta, isForcedApprovalTool, isRequireApprovalEnabled } from "./approval.js";
 import { activityTools } from "./tools/activity.js";
 import { adminTools } from "./tools/admin.js";
+import { batchTools } from "./tools/batch.js";
 import { explainTools } from "./tools/explain.js";
 import { healthTools } from "./tools/health.js";
 import { indexAdvisorTools } from "./tools/index-advisor.js";
@@ -12,6 +13,7 @@ import { schemaTools } from "./tools/schemas.js";
 import { serverStatsTools } from "./tools/server-stats.js";
 import { settingsTools } from "./tools/settings.js";
 import { statsTools } from "./tools/stats.js";
+import { typecodegenTools } from "./tools/typecodegen.js";
 
 // ─────────────────────────────────────────────────────────────────────────
 // POSTGRES_REQUIRE_APPROVAL: the opt-in that marks the state-changing tools
@@ -25,6 +27,7 @@ import { statsTools } from "./tools/stats.js";
 
 const allTools = [
   ...queryTools,
+  ...batchTools,
   ...schemaTools,
   ...explainTools,
   ...indexAdvisorTools,
@@ -35,6 +38,7 @@ const allTools = [
   ...settingsTools,
   ...activityTools,
   ...serverStatsTools,
+  ...typecodegenTools,
 ];
 
 describe("approval: parse rule", () => {
@@ -70,7 +74,7 @@ describe("approval: _meta composition", () => {
     // The exact current set, pinned so a new non-read-only tool is a visible
     // test diff rather than a silent omission.
     const forced = allTools.filter((t) => isForcedApprovalTool(t.annotations)).map((t) => t.name);
-    assert.deepEqual(forced.sort(), ["pg_explain", "pg_kill", "pg_query"]);
+    assert.deepEqual(forced.sort(), ["pg_batch", "pg_explain", "pg_kill", "pg_query"]);
     // Every other tool carries readOnlyHint: true and must not be forced.
     for (const tool of allTools) {
       assert.equal(
@@ -82,7 +86,7 @@ describe("approval: _meta composition", () => {
   });
 
   it("marks every state-changing tool with requiresUserInteraction: true when enabled", () => {
-    for (const name of ["pg_kill", "pg_query", "pg_explain"]) {
+    for (const name of ["pg_kill", "pg_query", "pg_batch", "pg_explain"]) {
       const tool = allTools.find((t) => t.name === name);
       assert.ok(tool, `${name} missing from the registry`);
       assert.deepEqual(buildToolMeta(tool, { requireApproval: true }), {

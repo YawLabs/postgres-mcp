@@ -284,11 +284,11 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("returns an array (usually empty under no contention)", async () => {
       const res = (await inspectLocks.handler({ limit: 50 })) as {
         ok: boolean;
-        data?: unknown[];
+        data?: { rows: unknown[]; truncated?: boolean };
         error?: string;
       };
       assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
-      assert.ok(Array.isArray(res.data));
+      assert.ok(Array.isArray(res.data?.rows));
       // No contention expected in isolated test run, but we don't hard-assert 0
       // since a parallel test could incidentally hold a lock.
     });
@@ -328,15 +328,17 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         const res = (await inspectLocks.handler({ limit: 50 })) as {
           ok: boolean;
           data?: {
-            blocked_pid: number;
-            blocking_pid: number;
-            blocked_query: string;
-            relation: string | null;
-            lock_type: string;
-          }[];
+            rows: {
+              blocked_pid: number;
+              blocking_pid: number;
+              blocked_query: string;
+              relation: string | null;
+              lock_type: string;
+            }[];
+          };
         };
         assert.equal(res.ok, true);
-        const pair = (res.data ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
+        const pair = (res.data?.rows ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
         assert.ok(pair, `expected a blocked=${waiterPid} blocking=${holderPid} pair, got ${JSON.stringify(res.data)}`);
         // The blocked query is the waiter's SELECT.
         assert.match(pair.blocked_query, /SELECT/i);
@@ -386,15 +388,17 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         const res = (await inspectLocks.handler({ limit: 50 })) as {
           ok: boolean;
           data?: {
-            blocked_pid: number;
-            blocking_pid: number;
-            blocked_query: string;
-            relation: string | null;
-            lock_type: string;
-          }[];
+            rows: {
+              blocked_pid: number;
+              blocking_pid: number;
+              blocked_query: string;
+              relation: string | null;
+              lock_type: string;
+            }[];
+          };
         };
         assert.equal(res.ok, true);
-        const pair = (res.data ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
+        const pair = (res.data?.rows ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
         assert.ok(pair, `expected a blocked=${waiterPid} blocking=${holderPid} pair, got ${JSON.stringify(res.data)}`);
         assert.match(pair.blocked_query, /UPDATE/i);
         // lock_type is transactionid (the wait kind), but the fallback
@@ -522,16 +526,18 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         const res = (await inspectLocks.handler({ limit: 50 })) as {
           ok: boolean;
           data?: {
-            blocked_pid: number;
-            blocking_pid: number;
-            blocked_query: string;
-            relation: string | null;
-            lock_type: string;
-          }[];
+            rows: {
+              blocked_pid: number;
+              blocking_pid: number;
+              blocked_query: string;
+              relation: string | null;
+              lock_type: string;
+            }[];
+          };
           error?: string;
         };
         assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
-        const pair = (res.data ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
+        const pair = (res.data?.rows ?? []).find((r) => r.blocked_pid === waiterPid && r.blocking_pid === holderPid);
         assert.ok(pair, `expected a blocked=${waiterPid} blocking=${holderPid} pair, got ${JSON.stringify(res.data)}`);
         assert.equal(pair.lock_type, "relation");
         assert.match(pair.blocked_query, /pg_authid/i);
@@ -550,16 +556,72 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         await endContention(holder, waiter, waiterPromise);
       }
     });
+
+    // Live truncation boundary. The handler asks for `limit + 1` rows so a
+    // complete list can be told apart from a cut one, and only the SERVER can
+    // honour that bind. Two waiters queued on one holder gives two real pairs,
+    // which is enough to exercise the boundary with no fabricated fixture.
+    it("truncates at `limit` live and reports truncated only when the cap cut rows", async () => {
+      const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      const waiterA = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      const waiterB = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await holder.connect();
+      await waiterA.connect();
+      await waiterB.connect();
+      let pendingA: Promise<unknown> | undefined;
+      let pendingB: Promise<unknown> | undefined;
+      try {
+        const holderPid = (await holder.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]!.pid;
+        const pidA = (await waiterA.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]!.pid;
+        const pidB = (await waiterB.query<{ pid: number }>("SELECT pg_backend_pid()::int AS pid")).rows[0]!.pid;
+
+        await holder.query("BEGIN");
+        await holder.query(`LOCK TABLE ${FIXTURE_SCHEMA}.users IN ACCESS EXCLUSIVE MODE`);
+
+        pendingA = waiterA.query(`SELECT 1 FROM ${FIXTURE_SCHEMA}.users LIMIT 1`).catch((e: unknown) => e);
+        pendingB = waiterB.query(`SELECT 1 FROM ${FIXTURE_SCHEMA}.users LIMIT 1`).catch((e: unknown) => e);
+        await waitUntilBlocked(pidA);
+        await waitUntilBlocked(pidB);
+
+        type LocksResult = {
+          ok: boolean;
+          data?: { rows: { blocked_pid: number; blocking_pid: number }[]; truncated?: boolean };
+        };
+
+        const full = (await inspectLocks.handler({ limit: 50 })) as LocksResult;
+        assert.equal(full.ok, true);
+        const pairs = (full.data?.rows ?? []).filter((r) => r.blocking_pid === holderPid);
+        assert.ok(
+          pairs.length >= 2,
+          `expected at least two blocked/blocker pairs for holder ${holderPid}, got ${JSON.stringify(full.data)}`,
+        );
+        assert.equal("truncated" in (full.data ?? {}), false, "an uncapped listing carries no truncated key at all");
+
+        const cut = (await inspectLocks.handler({ limit: 1 })) as LocksResult;
+        assert.equal(cut.ok, true);
+        assert.equal(cut.data?.truncated, true, "limit 1 over two real pairs must report truncated");
+        assert.equal(cut.data?.rows.length, 1, "the response must carry exactly `limit` rows");
+
+        await holder.query("ROLLBACK");
+      } finally {
+        // Close the holder first so the queued waiters are released and can end.
+        await holder.end().catch(() => {});
+        if (pendingA) await pendingA.catch(() => {});
+        if (pendingB) await pendingB.catch(() => {});
+        await waiterA.end().catch(() => {});
+        await waiterB.end().catch(() => {});
+      }
+    });
   });
 
   describe("pg_list_roles", () => {
     it("returns the current role and excludes pg_* by default", async () => {
       const res = (await listRoles.handler({ includeSystem: false })) as {
         ok: boolean;
-        data?: { name: string; can_login: boolean }[];
+        data?: { rows: { name: string; can_login: boolean }[] };
       };
       assert.equal(res.ok, true);
-      const names = (res.data ?? []).map((r) => r.name);
+      const names = (res.data?.rows ?? []).map((r) => r.name);
       assert.ok(names.length > 0);
       assert.ok(names.includes("postgres"), `expected 'postgres' role, got ${JSON.stringify(names)}`);
       assert.ok(!names.some((n) => n.startsWith("pg_")), `expected no pg_* roles, got ${JSON.stringify(names)}`);
@@ -568,10 +630,10 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("with includeSystem includes pg_* built-in roles", async () => {
       const res = (await listRoles.handler({ includeSystem: true })) as {
         ok: boolean;
-        data?: { name: string }[];
+        data?: { rows: { name: string }[] };
       };
       assert.equal(res.ok, true);
-      const names = (res.data ?? []).map((r) => r.name);
+      const names = (res.data?.rows ?? []).map((r) => r.name);
       assert.ok(
         names.some((n) => n.startsWith("pg_")),
         `expected at least one pg_* role`,
@@ -588,18 +650,20 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
       const res = (await listRoles.handler({ includeSystem: false })) as {
         ok: boolean;
         data?: {
-          name: string;
-          can_login: boolean;
-          superuser: boolean;
-          createdb: boolean;
-          createrole: boolean;
-          replication: boolean;
-          bypass_rls: boolean;
-        }[];
+          rows: {
+            name: string;
+            can_login: boolean;
+            superuser: boolean;
+            createdb: boolean;
+            createrole: boolean;
+            replication: boolean;
+            bypass_rls: boolean;
+          }[];
+        };
       };
       assert.equal(res.ok, true);
 
-      const postgres = (res.data ?? []).find((r) => r.name === "postgres");
+      const postgres = (res.data?.rows ?? []).find((r) => r.name === "postgres");
       assert.ok(postgres, "postgres role not present in listing");
       // The bootstrap superuser always has these attributes; pinning catches
       // a column-swap regression.
@@ -612,7 +676,7 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
 
       // FIXTURE_MEMBER_ROLE is created NOLOGIN -- locks the can_login=false
       // path. If the AS alias for rolcanlogin gets dropped, this fails.
-      const member = (res.data ?? []).find((r) => r.name === FIXTURE_MEMBER_ROLE);
+      const member = (res.data?.rows ?? []).find((r) => r.name === FIXTURE_MEMBER_ROLE);
       assert.ok(member, `${FIXTURE_MEMBER_ROLE} not present in listing`);
       assert.equal(member.can_login, false, "NOLOGIN fixture role should report can_login=false");
       assert.equal(member.superuser, false);
@@ -627,13 +691,13 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("returns member_of as a real JS string[] when role memberships exist", async () => {
       const res = (await listRoles.handler({ includeSystem: false })) as {
         ok: boolean;
-        data?: { name: string; member_of: string[] }[];
+        data?: { rows: { name: string; member_of: string[] }[] };
       };
       assert.equal(res.ok, true);
-      const member = (res.data ?? []).find((r) => r.name === FIXTURE_MEMBER_ROLE);
+      const member = (res.data?.rows ?? []).find((r) => r.name === FIXTURE_MEMBER_ROLE);
       assert.ok(
         member,
-        `expected ${FIXTURE_MEMBER_ROLE} in roles, got ${JSON.stringify((res.data ?? []).map((r) => r.name))}`,
+        `expected ${FIXTURE_MEMBER_ROLE} in roles, got ${JSON.stringify((res.data?.rows ?? []).map((r) => r.name))}`,
       );
       // Shape: real array, not stringly-typed.
       assert.ok(Array.isArray(member.member_of), `member_of must be an array, got ${typeof member.member_of}`);
@@ -646,17 +710,65 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         `expected ${FIXTURE_GROUP_ROLE} in member_of, got ${JSON.stringify(member.member_of)}`,
       );
     });
+
+    // Live truncation boundary. A stub can prove the handler's arithmetic but
+    // not that the SERVER honours `LIMIT $1` bound to limit + 1 -- a query
+    // that bound the wrong placeholder, or a handler that bounded with the
+    // wrong value, would stay green against any fake client.
+    it("truncates at `limit` live and reports truncated only when the cap cut rows", async () => {
+      // Establish the cluster really has more than one visible role first, or
+      // the boundary test proves nothing.
+      const baseline = (await listRoles.handler({ includeSystem: false, limit: 1000 })) as {
+        ok: boolean;
+        data?: { rows: { name: string }[]; truncated?: boolean };
+      };
+      assert.equal(baseline.ok, true);
+      const total = baseline.data?.rows.length ?? 0;
+      assert.ok(total > 1, `expected several roles in the cluster, got ${total}`);
+
+      const cut = (await listRoles.handler({ includeSystem: false, limit: 1 })) as {
+        ok: boolean;
+        data?: { rows: { name: string }[]; truncated?: boolean };
+      };
+      assert.equal(cut.ok, true);
+      assert.equal(cut.data?.truncated, true, `limit 1 over ${total} roles must report truncated`);
+      assert.equal(cut.data?.rows.length, 1, "the response must carry exactly `limit` rows");
+      // The surviving row is the ORDER BY r.rolname head of the full listing --
+      // proving the cap sliced the ordered result rather than reordering it.
+      assert.equal(cut.data?.rows[0]?.name, baseline.data?.rows[0]?.name);
+
+      const full = (await listRoles.handler({ includeSystem: false, limit: 1000 })) as {
+        ok: boolean;
+        data?: { rows: unknown[]; truncated?: boolean };
+      };
+      assert.equal(full.ok, true);
+      assert.equal("truncated" in (full.data ?? {}), false, "an uncapped listing carries no truncated key at all");
+      assert.equal(full.data?.rows.length, total);
+
+      // Exactly on the cap: limit === total is a COMPLETE list, not a cut one.
+      const onCap = (await listRoles.handler({ includeSystem: false, limit: total })) as {
+        ok: boolean;
+        data?: { rows: unknown[]; truncated?: boolean };
+      };
+      assert.equal(onCap.ok, true);
+      assert.equal(onCap.data?.rows.length, total);
+      assert.equal(
+        "truncated" in (onCap.data ?? {}),
+        false,
+        `limit ${total} equals the whole role list, so nothing was cut`,
+      );
+    });
   });
 
   describe("pg_table_privileges", () => {
     it("returns privileges for a specific table", async () => {
       const res = (await tablePrivileges.handler({ schema: FIXTURE_SCHEMA, table: "users" })) as {
         ok: boolean;
-        data?: { table: string; grantee: string; privilege_type: string }[];
+        data?: { rows: { table: string; grantee: string; privilege_type: string }[] };
       };
       assert.equal(res.ok, true);
       // The fixture owner (postgres) will have all privileges on the table.
-      const owner = (res.data ?? []).filter((r) => r.grantee === "postgres");
+      const owner = (res.data?.rows ?? []).filter((r) => r.grantee === "postgres");
       assert.ok(owner.length > 0, `expected postgres privileges on users table`);
       const privs = new Set(owner.map((r) => r.privilege_type));
       assert.ok(privs.has("SELECT"));
@@ -665,10 +777,10 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("without table arg lists all schema tables", async () => {
       const res = (await tablePrivileges.handler({ schema: FIXTURE_SCHEMA })) as {
         ok: boolean;
-        data?: { table: string }[];
+        data?: { rows: { table: string }[] };
       };
       assert.equal(res.ok, true);
-      const tables = new Set((res.data ?? []).map((r) => r.table));
+      const tables = new Set((res.data?.rows ?? []).map((r) => r.table));
       assert.ok(tables.has("users"));
       assert.ok(tables.has("posts"));
     });
@@ -870,10 +982,10 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("returns finite dead_ratio in [0, 1] for every row", async () => {
       const res = (await tableBloat.handler({ minDeadRatio: 0, limit: 100 })) as {
         ok: boolean;
-        data?: { table: string; dead_ratio: number }[];
+        data?: { rows: { table: string; dead_ratio: number }[]; truncated?: boolean };
       };
       assert.equal(res.ok, true);
-      for (const row of res.data ?? []) {
+      for (const row of res.data?.rows ?? []) {
         assert.ok(Number.isFinite(row.dead_ratio), `dead_ratio must be finite for ${row.table}, got ${row.dead_ratio}`);
         assert.ok(
           row.dead_ratio >= 0 && row.dead_ratio <= 1,
@@ -913,25 +1025,25 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
       // green while every real caller started getting a validation error.
       const baseline = (await tableBloat.handler({ schema: FIXTURE_SCHEMA, minDeadRatio: 0, limit: 200 })) as {
         ok: boolean;
-        data?: { table: string; dead_ratio: number }[];
+        data?: { rows: { table: string; dead_ratio: number }[] };
       };
       assert.equal(baseline.ok, true);
-      assert.ok((baseline.data ?? []).length > 0, "expected at least one baseline row after ANALYZE");
+      assert.ok((baseline.data?.rows ?? []).length > 0, "expected at least one baseline row after ANALYZE");
 
       const threshold = 0.5;
       const filtered = (await tableBloat.handler({ schema: FIXTURE_SCHEMA, minDeadRatio: threshold, limit: 200 })) as {
         ok: boolean;
-        data?: { table: string; dead_ratio: number }[];
+        data?: { rows: { table: string; dead_ratio: number }[] };
       };
       assert.equal(filtered.ok, true);
       // Property A: every filtered row passes the threshold.
-      for (const r of filtered.data ?? []) {
+      for (const r of filtered.data?.rows ?? []) {
         assert.ok(r.dead_ratio >= threshold, `${r.table} ratio=${r.dead_ratio} should be >= ${threshold}`);
       }
       // Property B: every baseline row below the threshold is filtered out.
-      for (const b of (baseline.data ?? []).filter((r) => r.dead_ratio < threshold)) {
+      for (const b of (baseline.data?.rows ?? []).filter((r) => r.dead_ratio < threshold)) {
         assert.ok(
-          !(filtered.data ?? []).some((f) => f.table === b.table),
+          !(filtered.data?.rows ?? []).some((f) => f.table === b.table),
           `${b.table} (ratio=${b.dead_ratio}) should be absent at threshold=${threshold}`,
         );
       }
@@ -943,10 +1055,10 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
     it("filters by schema when provided (no cross-schema leakage)", async () => {
       const res = (await tableBloat.handler({ schema: FIXTURE_SCHEMA, minDeadRatio: 0, limit: 200 })) as {
         ok: boolean;
-        data?: { schema: string }[];
+        data?: { rows: { schema: string }[] };
       };
       assert.equal(res.ok, true);
-      for (const row of res.data ?? []) {
+      for (const row of res.data?.rows ?? []) {
         assert.equal(row.schema, FIXTURE_SCHEMA, `expected only ${FIXTURE_SCHEMA}, got ${row.schema}`);
       }
     });
@@ -968,7 +1080,9 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
           method,
         })) as {
           ok: boolean;
-          data?: { schema: string; table: string; live_tuples: string; dead_tuples: string; dead_ratio: number }[];
+          data?: {
+            rows: { schema: string; table: string; live_tuples: string; dead_tuples: string; dead_ratio: number }[];
+          };
           error?: string;
         };
 
@@ -979,9 +1093,9 @@ describe("integration: admin + stats tools", { skip: !integrationEnabled() }, ()
         }
 
         assert.equal(res.ok, true, `method=${method} failed: ${res.error}`);
-        assert.ok(Array.isArray(res.data));
+        assert.ok(Array.isArray(res.data?.rows));
         // All rows must belong to the fixture schema.
-        for (const row of res.data ?? []) {
+        for (const row of res.data?.rows ?? []) {
           assert.equal(row.schema, FIXTURE_SCHEMA);
           assert.equal(typeof row.dead_ratio, "number");
           // live_tuples and dead_tuples are text (bigint-safe serialization).

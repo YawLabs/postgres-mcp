@@ -7,7 +7,7 @@ import {
   userSchemaFilter,
   withSharedClient,
 } from "../api.js";
-import { warningsField } from "./output.js";
+import { capRows, truncatedField, warningsField } from "./output.js";
 import { identSchema } from "./params.js";
 
 /**
@@ -171,7 +171,9 @@ export const statsTools = [
       "enable track_io_timing in postgresql.conf to get non-null values). " +
       "Scoped to the database in DATABASE_URL: pg_stat_statements is cluster-wide, so results " +
       "are filtered by `dbid` to match every other tool here rather than leaking query text " +
-      "from unrelated databases sharing the cluster.",
+      "from unrelated databases sharing the cluster. " +
+      "`rows` is capped at `limit` (default 20); when the cap cut rows, `truncated: true` is set -- " +
+      "raise `limit` to see the rest.",
     annotations: {
       title: "Top queries by execution time",
       readOnlyHint: true,
@@ -239,6 +241,7 @@ export const statsTools = [
           "Times least-executed entries were evicted for exceeding pg_stat_statements.max. Non-zero " +
             "means this ranking is drawn from an INCOMPLETE population. Absent below extension 1.9.",
         ),
+      truncated: truncatedField("`rows`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -353,7 +356,8 @@ export const statsTools = [
          WHERE dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
          ORDER BY ${orderCol} DESC NULLS LAST
          LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
           infoSql ? run<StatsResetRow>(infoSql) : null,
         ]);
@@ -361,6 +365,7 @@ export const statsTools = [
         // failing is a tool failure -- a failed probe degrades to a _warnings
         // entry inside withStatsReset.
         if (!rowsRes.ok) return { ok: false, error: rowsRes.error };
+        const capped = capRows(rowsRes.data ?? [], limit);
         if (!infoRes) {
           // Extension too old to have the view. Omit the three fields entirely
           // rather than emitting nulls: everywhere else in this file
@@ -370,7 +375,8 @@ export const statsTools = [
           return {
             ok: true,
             data: {
-              rows: rowsRes.data ?? [],
+              rows: capped.rows,
+              ...(capped.truncated ? { truncated: true } : {}),
               _warnings: [
                 `pg_stat_statements ${extVersion} predates pg_stat_statements_info ` +
                   `(added in ${PG_STAT_STATEMENTS_INFO_MIN_VERSION}), so the reset point and the ` +
@@ -379,7 +385,10 @@ export const statsTools = [
             },
           };
         }
-        return { ok: true, data: withStatsReset(rowsRes.data ?? [], infoRes, "pg_stat_statements_info") };
+        return {
+          ok: true,
+          data: withStatsReset(capped.rows, infoRes, "pg_stat_statements_info", capped.truncated),
+        };
       });
     },
   },
@@ -398,7 +407,9 @@ export const statsTools = [
       "workload; `stats_reset: null` means the start of the window is unknown.\n" +
       "On PostgreSQL 16+ each row also carries `last_seq_scan` and `last_idx_scan` timestamps " +
       "(null = no such scan since the reset), which separate 'scanned hard months ago' from " +
-      "'being scanned right now' in a way the raw counts cannot.",
+      "'being scanned right now' in a way the raw counts cannot. " +
+      "`rows` is capped at `limit` (default 20); when the cap cut rows, `truncated: true` is set -- " +
+      "raise `limit` to see the rest.",
     annotations: {
       title: "Find tables with heavy sequential scans",
       readOnlyHint: true,
@@ -441,6 +452,7 @@ export const statsTools = [
         }),
       ),
       ...statsResetFields,
+      truncated: truncatedField("`rows`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -461,7 +473,8 @@ export const statsTools = [
       // round-trip on the first stats call and nothing afterwards.
       const serverVersion = await getServerVersionNum();
       const schemaFilter = schema ? "AND schemaname = $3" : `AND ${userSchemaFilter("schemaname")}`;
-      const params: unknown[] = [minSize, limit];
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const params: unknown[] = [minSize, limit + 1];
       if (schema) params.push(schema);
       // Two queries on one connection -- see api.ts:withSharedClient. They are
       // independent (the shared client just serializes them), and the reset
@@ -507,7 +520,8 @@ export const statsTools = [
         // latter failing is a tool failure -- a failed probe degrades to a
         // _warnings entry inside withStatsReset.
         if (!rowsRes.ok) return { ok: false, error: rowsRes.error };
-        return { ok: true, data: withStatsReset(rowsRes.data ?? [], resetRes) };
+        const capped = capRows(rowsRes.data ?? [], limit);
+        return { ok: true, data: withStatsReset(capped.rows, resetRes, "pg_stat_database", capped.truncated) };
       });
     },
   },
@@ -536,7 +550,9 @@ export const statsTools = [
       "far better basis for a decision than a bare count.\n" +
       "On PostgreSQL 18+, do not fall back on the old 'the leading column is never filtered, so " +
       "this index is dead weight' reasoning. Skip scan lets the planner use a multi-column " +
-      "btree whose leading column is unconstrained, so such an index can now be doing real work.",
+      "btree whose leading column is unconstrained, so such an index can now be doing real work. " +
+      "`rows` is capped at `limit` (default 50); when the cap cut rows, `truncated: true` is set -- " +
+      "raise `limit` to see the rest.",
     annotations: {
       title: "Find unused indexes",
       readOnlyHint: true,
@@ -575,6 +591,7 @@ export const statsTools = [
         }),
       ),
       ...statsResetFields,
+      truncated: truncatedField("`rows`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -592,7 +609,8 @@ export const statsTools = [
       // s.last_idx_scan does not exist before PG16.
       const serverVersion = await getServerVersionNum();
       const schemaFilter = schema ? "AND s.schemaname = $3" : `AND ${userSchemaFilter("s.schemaname")}`;
-      const params: unknown[] = [maxScans, limit];
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const params: unknown[] = [maxScans, limit + 1];
       if (schema) params.push(schema);
       // Two queries on one connection -- see api.ts:withSharedClient. The
       // stats_reset probe is what keeps a zero-scan row from reading as
@@ -631,7 +649,8 @@ export const statsTools = [
           run<StatsResetRow>(STATS_RESET_SQL),
         ]);
         if (!rowsRes.ok) return { ok: false, error: rowsRes.error };
-        return { ok: true, data: withStatsReset(rowsRes.data ?? [], resetRes) };
+        const capped = capRows(rowsRes.data ?? [], limit);
+        return { ok: true, data: withStatsReset(capped.rows, resetRes, "pg_stat_database", capped.truncated) };
       });
     },
   },
@@ -675,6 +694,12 @@ export interface StatsWindow<Row> {
    * on the table/index tools, whose sources have no such eviction concept.
    */
   dealloc?: string | null;
+  /**
+   * Present and true only when the `limit` cap cut rows from `rows` -- the key
+   * is ABSENT for a complete list, never `truncated: false`. Same convention as
+   * pg_show_settings.
+   */
+  truncated?: boolean;
   /** Present only when the reset context could not be read. */
   _warnings?: string[];
 }
@@ -697,10 +722,12 @@ export function withStatsReset<Row>(
   rows: Row[],
   resetRes: ApiResponse<StatsResetRow[]>,
   sourceView = "pg_stat_database",
+  truncated = false,
 ): StatsWindow<Row> {
   if (!resetRes.ok) {
     return {
       rows,
+      ...(truncated ? { truncated: true } : {}),
       stats_reset: null,
       stats_reset_age_seconds: null,
       _warnings: [`stats_reset lookup failed, so counter age is unknown: ${resetRes.error}`],
@@ -714,6 +741,7 @@ export function withStatsReset<Row>(
     // "never reset".
     return {
       rows,
+      ...(truncated ? { truncated: true } : {}),
       stats_reset: null,
       stats_reset_age_seconds: null,
       _warnings: [`${sourceView} returned no row, so counter age is unknown`],
@@ -721,6 +749,7 @@ export function withStatsReset<Row>(
   }
   const out: StatsWindow<Row> = {
     rows,
+    ...(truncated ? { truncated: true } : {}),
     stats_reset: row.stats_reset,
     stats_reset_age_seconds: row.stats_reset_age_seconds,
   };

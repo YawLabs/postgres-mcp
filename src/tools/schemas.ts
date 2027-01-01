@@ -1,7 +1,62 @@
 import { z } from "zod";
 import { getServerVersionNum, PG18, runInternal, userSchemaFilter, withSharedClient } from "../api.js";
-import { rowsOutput, warningsField } from "./output.js";
+import { capRows, rowsOutput, truncatedField, warningsField } from "./output.js";
 import { identSchema } from "./params.js";
+
+/**
+ * The `schema` value that means "every non-system schema" on the schema list
+ * tools. `*` is the canonical spelling and the one the descriptions advertise;
+ * `all` is accepted as an alias so an agent that guesses either gets the same
+ * answer. Omitting `schema` still means 'public' -- the documented default,
+ * and what every caller of these tools has always got.
+ */
+const ALL_SCHEMAS = "*";
+
+/** True when the caller asked for every non-system schema. */
+function isAllSchemas(schema: string): boolean {
+  return schema === ALL_SCHEMAS || schema.toLowerCase() === "all";
+}
+
+/**
+ * The `WHERE` predicate a schema-scoped tool binds its schema parameter to.
+ *
+ * One predicate rather than two SQL branches, so parameter positions never
+ * shift: $1 is always the schema (normalized to `*` by the handler for the
+ * wildcard), and the `limit`/`offset`/`pattern` placeholders stay exactly
+ * where they were. An explicit schema still matches by equality; the wildcard
+ * routes through userSchemaFilter, the single definition of "not a system
+ * schema" the codebase shares -- so a user schema named `pgagent` IS listed
+ * while pg_catalog / information_schema / pg_toast / pg_temp_N are not.
+ *
+ * `column` must be a literal from this codebase, never a caller-supplied value.
+ */
+function schemaPredicate(column: string, param = "$1"): string {
+  return `((${param} = '*' AND ${userSchemaFilter(column)}) OR ${column} = ${param})`;
+}
+
+/** The `schema` parameter every pg_list_* tool declares. */
+const schemaInputField = identSchema
+  .default("public")
+  .describe(
+    "Schema name (defaults to 'public'). Pass '*' (the wildcard; 'all' is accepted as an alias) to " +
+      "cover every non-system schema: pg_catalog, information_schema, pg_toast and pg_temp_* are excluded.",
+  );
+
+/**
+ * The relation-name filter pg_list_tables / pg_list_views / pg_list_functions
+ * declare. Named and shaped like pg_show_settings.pattern and
+ * pg_search_columns.pattern: a case-insensitive SQL LIKE (ILIKE) pattern,
+ * `%` = everything.
+ */
+const namePatternInputField = z
+  .string()
+  .min(1)
+  .default("%")
+  .describe(
+    "SQL LIKE pattern matched case-insensitively (ILIKE) against the relation name, with `%` as the " +
+      "wildcard. Default '%' = every relation. Note `_` is also a LIKE wildcard (one character) -- " +
+      "use `\\_` for a literal underscore.",
+  );
 
 /**
  * Constraint metadata shared by the foreign_keys, referenced_by and
@@ -63,10 +118,15 @@ export const schemaTools = [
   {
     name: "pg_list_tables",
     description:
-      "List tables (and optionally views) in a schema. Returns name, type (table/view/materialized " +
-      "view/foreign), and estimated row count (from `reltuples`; null = no ANALYZE yet on PG 14+; " +
-      "0 may mean empty or unanalyzed on PG <= 13). " +
-      "Paginate via `limit`/`offset` on very large schemas.",
+      "List tables (and optionally views) in a schema, or across every non-system schema. Returns " +
+      "`schema`, name, type (table/view/materialized view/foreign/partitioned), and estimated row " +
+      "count (from `reltuples`; null = no ANALYZE yet on PG 14+; 0 may mean empty or unanalyzed on " +
+      "PG <= 13). `schema` defaults to 'public'; pass '*' ('all' is accepted as an alias) to list " +
+      "every non-system schema -- pg_catalog, information_schema, pg_toast and pg_temp_* are excluded, " +
+      "and rows are ordered by schema then name. `pattern` narrows by relation name " +
+      "(case-insensitive LIKE: 'user_%' , '%invoice%'). " +
+      "Paginate via `limit`/`offset` on very large schemas; when the `limit` cap cut rows, " +
+      "`truncated: true` is set. Returns `{rows, truncated?}`.",
     annotations: {
       title: "List tables in a schema",
       readOnlyHint: true,
@@ -75,13 +135,18 @@ export const schemaTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
+      schema: schemaInputField,
       includeViews: z.boolean().default(false).describe("If true, include views and materialized views."),
+      pattern: namePatternInputField,
       limit: z.number().int().min(1).max(10_000).default(500).describe("Max rows to return (default 500, max 10000)."),
       offset: z.number().int().min(0).default(0).describe("Rows to skip for pagination (default 0)."),
     }),
     outputSchema: rowsOutput(
       z.object({
+        // Additive: the schema the relation lives in. It was implied while the
+        // tool could only look at one schema; under the '*' wildcard the
+        // `name` alone is ambiguous between schemas.
+        schema: z.string().describe("The schema the relation lives in."),
         name: z.string(),
         type: z
           .string()
@@ -99,27 +164,34 @@ export const schemaTools = [
               "table reports 0 instead, indistinguishable from empty.",
           ),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct (non-MCP) callers, which bypass the
       // schema. Matches the precedent in pg_explain / pg_table_bloat.
       const {
-        schema = "public",
+        schema: rawSchema = "public",
         includeViews = false,
+        pattern = "%",
         limit = 500,
         offset = 0,
       } = input as {
         schema?: string;
         includeViews?: boolean;
+        pattern?: string;
         limit?: number;
         offset?: number;
       };
+      // Normalize the wildcard to the canonical `*` so the predicate in
+      // schemaPredicate only ever sees one form.
+      const schema = isAllSchemas(rawSchema) ? ALL_SCHEMAS : rawSchema;
       const kinds = includeViews ? "('r', 'v', 'm', 'f', 'p')" : "('r', 'f', 'p')";
       // `estimated_rows` is `number | null`, not `number`: the NULLIF below
       // maps PG14+'s "never analyzed" sentinel (-1) to NULL, which is the case
       // this tool's own description tells callers to expect.
-      return runInternal<{ name: string; type: string; estimated_rows: number | null }>(
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const res = await runInternal<{ schema: string; name: string; type: string; estimated_rows: number | null }>(
         `SELECT
+           n.nspname AS schema,
            c.relname AS name,
            CASE c.relkind
              WHEN 'r' THEN 'table'
@@ -132,12 +204,22 @@ export const schemaTools = [
            NULLIF(round(c.reltuples), -1)::float8 AS estimated_rows
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1
+         WHERE ${schemaPredicate("n.nspname")}
            AND c.relkind IN ${kinds}
-         ORDER BY c.relname
+           AND c.relname ILIKE $4
+         ORDER BY n.nspname, c.relname
          LIMIT $2 OFFSET $3`,
-        [schema, limit, offset],
+        [schema, limit + 1, offset, pattern],
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 
@@ -148,7 +230,13 @@ export const schemaTools = [
       "`comment` (the relation's COMMENT ON text; null when none), columns (name, type, nullable, default, " +
       "`generated`, `identity`, column `comment`), primary key, foreign keys " +
       "(outgoing), `referenced_by` (other tables whose FKs point at this one), `constraints` " +
-      "(CHECK / UNIQUE non-PK / EXCLUDE), indexes, and partition info (`partition_of` parent, " +
+      "(CHECK / UNIQUE non-PK / EXCLUDE), indexes (each with `valid` / `ready`, plus `invalid_indexes` " +
+      "and a `_warnings` entry when any index is invalid -- a failed CREATE INDEX CONCURRENTLY " +
+      "leaves an index the planner ignores), non-internal `triggers` (name, definition, `enabled`: " +
+      "origin / disabled / replica / always), row level security (`rls_enabled`, `rls_forced`, and " +
+      "`policies` from pg_policies), `estimated_rows` (reltuples; null when never ANALYZEd) and " +
+      "storage sizes (`total_size_bytes` / `relation_size_bytes`, decimal strings, null for views " +
+      "and foreign tables), and partition info (`partition_of` parent, " +
       "`partitions` children). Works on views and materialized views too -- PK/FK/constraint/index " +
       "lists will simply be empty for a plain view. Use `kind` to disambiguate before assuming you " +
       "can write to the relation. Generated columns (`generated`: 'stored' / 'virtual') and " +
@@ -261,8 +349,62 @@ export const schemaTools = [
           definition: z.string(),
           is_unique: z.boolean(),
           is_primary: z.boolean(),
+          valid: z
+            .boolean()
+            .describe(
+              "indisvalid. False means the planner ignores this index (e.g. a failed CREATE INDEX CONCURRENTLY) -- REINDEX or DROP it.",
+            ),
+          ready: z.boolean().describe("indisready. False means the index is still being built or was never completed."),
         }),
       ),
+      invalid_indexes: z
+        .array(z.string())
+        .describe("Names of indexes on this relation with valid=false. Empty when every index is valid."),
+      triggers: z
+        .array(
+          z.object({
+            name: z.string(),
+            definition: z.string().describe("pg_get_triggerdef: the CREATE TRIGGER statement."),
+            enabled: z
+              .string()
+              .describe("origin | disabled | replica | always, mapped from tgenabled. 'disabled' does nothing."),
+          }),
+        )
+        .describe("Non-internal triggers on this relation. Empty when it has none."),
+      rls_enabled: z.boolean().describe("pg_class.relrowsecurity: is row level security turned on for this relation?"),
+      rls_forced: z.boolean().describe("pg_class.relforcerowsecurity: does RLS also apply to the table owner?"),
+      policies: z
+        .array(
+          z.object({
+            name: z.string(),
+            permissive: z.string().describe("PERMISSIVE | RESTRICTIVE."),
+            roles: z.array(z.string()).describe("Roles the policy applies to; ['public'] means everyone."),
+            cmd: z.string().describe("ALL | SELECT | INSERT | UPDATE | DELETE."),
+            qual: z.string().nullable().describe("USING expression; null when the policy has none."),
+            with_check: z.string().nullable().describe("WITH CHECK expression; null when the policy has none."),
+          }),
+        )
+        .describe("RLS policies on this relation (pg_policies). Empty when none."),
+      estimated_rows: z
+        .number()
+        .nullable()
+        .describe(
+          "Estimate from pg_class.reltuples, same value pg_list_tables reports. Null when never ANALYZEd " +
+            "(PG14+) or when the fetch failed.",
+        ),
+      total_size_bytes: z
+        .string()
+        .nullable()
+        .describe(
+          "pg_total_relation_size as a decimal string: the relation plus its indexes and TOAST. Null for " +
+            "views, foreign tables, and partitioned parents with no ordinary-table partitions in the tree.",
+        ),
+      relation_size_bytes: z
+        .string()
+        .nullable()
+        .describe(
+          "pg_relation_size as a decimal string: the relation's own storage, excluding indexes. Same nullability as total_size_bytes.",
+        ),
       partition_of: z
         .object({ schema: z.string(), table: z.string() })
         .optional()
@@ -439,12 +581,19 @@ export const schemaTools = [
         ORDER BY con.conname
       `;
 
+      // `valid` / `ready` (indisvalid / indisready) are the two flags that
+      // answer "why is this index not being used?": a CREATE INDEX CONCURRENTLY
+      // that failed leaves the index behind with indisvalid = false, and the
+      // planner ignores it. An unqualified index list reports it exactly like a
+      // working one. Both columns exist on every supported release (14-19).
       const indexesQuery = `
         SELECT
           i.relname AS name,
           pg_catalog.pg_get_indexdef(ix.indexrelid) AS definition,
           ix.indisunique AS is_unique,
-          ix.indisprimary AS is_primary
+          ix.indisprimary AS is_primary,
+          ix.indisvalid AS valid,
+          ix.indisready AS ready
         FROM pg_catalog.pg_index ix
         JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
         JOIN pg_catalog.pg_class c ON c.oid = ix.indrelid
@@ -452,6 +601,93 @@ export const schemaTools = [
         WHERE n.nspname = $1
           AND c.relname = $2
         ORDER BY i.relname
+      `;
+
+      // Non-internal triggers only: pg_trigger also carries the constraint
+      // triggers postgres creates itself (tgisinternal), which are noise here
+      // and duplicate what the constraints list already says. `tgparentid = 0`
+      // drops the per-partition clone of a trigger declared on a partitioned
+      // parent (the clone is not internal, measured on PG 19, so `tgisinternal`
+      // alone listed it on every partition as if declared there). tgenabled is
+      // the "char" column ALTER TABLE ... DISABLE TRIGGER flips; a trigger that
+      // is listed but disabled is doing nothing, so map it to a readable word
+      // rather than passing the raw letter through.
+      const triggersQuery = `
+        SELECT
+          t.tgname AS name,
+          pg_catalog.pg_get_triggerdef(t.oid) AS definition,
+          CASE t.tgenabled
+            WHEN 'O' THEN 'origin'
+            WHEN 'D' THEN 'disabled'
+            WHEN 'R' THEN 'replica'
+            WHEN 'A' THEN 'always'
+            ELSE t.tgenabled::text
+          END AS enabled
+        FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relname = $2
+          AND NOT t.tgisinternal
+          AND t.tgparentid = 0
+        ORDER BY t.tgname
+      `;
+
+      // pg_policies has existed since 9.5 and has this exact column set on
+      // every version this server supports. `roles` is a name[] there, which
+      // node-pg does NOT parse into an array (name[] is not text[]), so cast it
+      // explicitly -- other tools in this repo do the same for name[] columns.
+      const policiesQuery = `
+        SELECT
+          p.policyname AS name,
+          p.permissive,
+          p.roles::text[] AS roles,
+          p.cmd,
+          p.qual,
+          p.with_check
+        FROM pg_catalog.pg_policies p
+        WHERE p.schemaname = $1
+          AND p.tablename = $2
+        ORDER BY p.policyname
+      `;
+
+      // Row security flags, row estimate and storage size in ONE statement --
+      // all four are pg_class columns (plus the size functions), so they cost
+      // one catalog query rather than four.
+      //
+      // The size functions are wrapped in a relkind CASE rather than called
+      // unconditionally: pg_total_relation_size errors outright on a foreign
+      // table whose FDW does not implement the size callbacks, which would take
+      // the whole describe down with it (the sub-query fails and the storage
+      // section vanishes). 'r' and 'm' are the relkinds the functions always
+      // handle; a partitioned parent ('p') returns 0 for the parent's own
+      // storage, so its size is summed over the partitions instead -- that is
+      // where the data actually lives.
+      const storageQuery = `
+        SELECT
+          c.relrowsecurity AS rls_enabled,
+          c.relforcerowsecurity AS rls_forced,
+          NULLIF(round(c.reltuples), -1)::float8 AS estimated_rows,
+          CASE
+            WHEN c.relkind = 'p' THEN (
+              SELECT sum(pg_catalog.pg_total_relation_size(t.relid))::text
+                FROM pg_catalog.pg_partition_tree(c.oid) t
+                JOIN pg_catalog.pg_class tc ON tc.oid = t.relid
+               WHERE tc.relkind IN ('r', 'm'))
+            WHEN c.relkind IN ('r', 'm') THEN pg_catalog.pg_total_relation_size(c.oid)::text
+          END AS total_size_bytes,
+          CASE
+            WHEN c.relkind = 'p' THEN (
+              SELECT sum(pg_catalog.pg_relation_size(t.relid))::text
+                FROM pg_catalog.pg_partition_tree(c.oid) t
+                JOIN pg_catalog.pg_class tc ON tc.oid = t.relid
+               WHERE tc.relkind IN ('r', 'm'))
+            WHEN c.relkind IN ('r', 'm') THEN pg_catalog.pg_relation_size(c.oid)::text
+          END AS relation_size_bytes
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relname = $2
       `;
 
       // CHECK / UNIQUE-non-PK / EXCLUDE constraints. PK and FK are handled by
@@ -557,24 +793,47 @@ export const schemaTools = [
         ORDER BY childn.nspname, child.relname
       `;
 
-      // 9-way fanout against pg_catalog. We share one connection so this
-      // single tool call cannot saturate the pool (default max 5) and starve
-      // a concurrent call. pg's PoolClient serializes queries internally, so
-      // `Promise.all` here serializes too -- the structure is preserved for
-      // readability, not for parallelism.
+      // Twelve catalog queries on ONE shared connection: this single tool call
+      // cannot saturate the pool (default max 5) and starve a concurrent call.
+      // Awaited ONE AT A TIME, not Promise.all: a PoolClient serializes its
+      // queries anyway, and issuing them concurrently made pg 8.23 warn
+      // "Calling client.query() when the client is already executing a query".
       return withSharedClient(async (run) => {
-        const [kindRes, cols, pk, fks, idxs, constraints, referencedBy, partitionParent, partitionChildren] =
-          await Promise.all([
-            run<{ kind: string; comment: string | null }>(kindQuery, [schema, table]),
-            run(columnsQuery, [schema, table]),
-            run<{ column_name: string }>(primaryKeyQuery, [schema, table]),
-            run(foreignKeysQuery, [schema, table]),
-            run(indexesQuery, [schema, table]),
-            run(constraintsQuery, [schema, table]),
-            run(referencedByQuery, [schema, table]),
-            run<{ schema: string; table: string }>(partitionParentQuery, [schema, table]),
-            run(partitionChildrenQuery, [schema, table]),
-          ]);
+        const kindRes = await run<{ kind: string; comment: string | null }>(kindQuery, [schema, table]);
+        const cols = await run(columnsQuery, [schema, table]);
+        const pk = await run<{ column_name: string }>(primaryKeyQuery, [schema, table]);
+        const fks = await run(foreignKeysQuery, [schema, table]);
+        const idxs = await run<{
+          name: string;
+          definition: string;
+          is_unique: boolean;
+          is_primary: boolean;
+          valid: boolean;
+          ready: boolean;
+        }>(indexesQuery, [schema, table]);
+        const constraints = await run(constraintsQuery, [schema, table]);
+        const referencedBy = await run(referencedByQuery, [schema, table]);
+        const partitionParent = await run<{ schema: string; table: string }>(partitionParentQuery, [schema, table]);
+        const partitionChildren = await run(partitionChildrenQuery, [schema, table]);
+        const triggersRes = await run<{ name: string; definition: string; enabled: string }>(triggersQuery, [
+          schema,
+          table,
+        ]);
+        const policiesRes = await run<{
+          name: string;
+          permissive: string;
+          roles: string[];
+          cmd: string;
+          qual: string | null;
+          with_check: string | null;
+        }>(policiesQuery, [schema, table]);
+        const storageRes = await run<{
+          rls_enabled: boolean;
+          rls_forced: boolean;
+          estimated_rows: number | null;
+          total_size_bytes: string | null;
+          relation_size_bytes: string | null;
+        }>(storageQuery, [schema, table]);
 
         if (!cols.ok) return cols;
         // "Not found" is decided by the pg_class row, not by the column list:
@@ -624,8 +883,24 @@ export const schemaTools = [
         if (!referencedBy.ok) warnings.push(`referenced_by fetch failed: ${referencedBy.error}`);
         if (!partitionParent.ok) warnings.push(`partition_of fetch failed: ${partitionParent.error}`);
         if (!partitionChildren.ok) warnings.push(`partitions fetch failed: ${partitionChildren.error}`);
+        if (!triggersRes.ok) warnings.push(`triggers fetch failed: ${triggersRes.error}`);
+        if (!policiesRes.ok) warnings.push(`policies fetch failed: ${policiesRes.error}`);
+        if (!storageRes.ok) warnings.push(`storage/row-security fetch failed: ${storageRes.error}`);
 
         const parentRow = partitionParent.ok ? partitionParent.data?.[0] : undefined;
+        const storageRow = storageRes.ok ? storageRes.data?.[0] : undefined;
+        // An index with indisvalid = false is the fingerprint of a failed
+        // CREATE INDEX CONCURRENTLY: it exists, the planner ignores it, and
+        // the index list alone reads exactly like a healthy one. Call that out
+        // in the same channel the partial failures use, naming the indexes so
+        // the caller knows which one to REINDEX or DROP.
+        const invalidIndexes = (idxs.ok ? (idxs.data ?? []) : []).filter((i) => !i.valid).map((i) => i.name);
+        if (invalidIndexes.length > 0) {
+          warnings.push(
+            `index(es) invalid and ignored by the planner: ${invalidIndexes.join(", ")} ` +
+              `-- re-run CREATE INDEX CONCURRENTLY (or REINDEX) to fix`,
+          );
+        }
 
         return {
           ok: true,
@@ -640,6 +915,24 @@ export const schemaTools = [
             referenced_by: referencedBy.ok ? referencedBy.data : [],
             constraints: constraints.ok ? constraints.data : [],
             indexes: idxs.ok ? idxs.data : [],
+            invalid_indexes: invalidIndexes,
+            triggers: triggersRes.ok ? (triggersRes.data ?? []) : [],
+            // Row security flags and policies: a policy list with no flag
+            // leaves "is RLS actually ON?" unanswered, and the flags with no
+            // policy list leave "what does it allow?" unanswered. Both are
+            // emitted, defaults false when the storage fetch failed.
+            rls_enabled: storageRow?.rls_enabled ?? false,
+            rls_forced: storageRow?.rls_forced ?? false,
+            policies: policiesRes.ok ? (policiesRes.data ?? []) : [],
+            // `estimated_rows` repeats what pg_list_tables reports for the same
+            // relation (NULLIF(round(reltuples), -1)::float8); null when the
+            // relation has never been ANALYZEd (PG14+) or the fetch failed.
+            estimated_rows: storageRow?.estimated_rows ?? null,
+            // Sizes as decimal strings (consistent with every other size in
+            // this server). Null for relations the size functions do not apply
+            // to -- views, foreign tables -- and when the fetch failed.
+            total_size_bytes: storageRow?.total_size_bytes ?? null,
+            relation_size_bytes: storageRow?.relation_size_bytes ?? null,
             ...(parentRow ? { partition_of: parentRow } : {}),
             ...(partitionChildren.ok && (partitionChildren.data ?? []).length > 0
               ? { partitions: partitionChildren.data }
@@ -654,9 +947,13 @@ export const schemaTools = [
   {
     name: "pg_list_views",
     description:
-      "List views and materialized views in a schema with their SQL definitions. Use this over " +
-      "`pg_list_tables` with `includeViews: true` when you want the view body, not just names. " +
-      "Results are capped at `limit` (default 200, max 1000), ordered by view name.",
+      "List views and materialized views in a schema -- or across every non-system schema -- with " +
+      "their SQL definitions. Use this over `pg_list_tables` with `includeViews: true` when you want " +
+      "the view body, not just names. `schema` defaults to 'public'; pass '*' ('all' is accepted as " +
+      "an alias) for every non-system schema, with rows ordered by schema then name. `pattern` " +
+      "narrows by view name (case-insensitive LIKE). " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by view name; when the cap " +
+      "cut rows, `truncated: true` is set. Returns `{rows, truncated?}`.",
     annotations: {
       title: "List views with definitions",
       readOnlyHint: true,
@@ -665,53 +962,75 @@ export const schemaTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
+      schema: schemaInputField,
       includeMaterialized: z.boolean().default(true).describe("If true, include materialized views."),
+      pattern: namePatternInputField,
       limit: z.number().int().min(1).max(1000).default(200).describe("Max views to return (default 200, max 1000)."),
     }),
     outputSchema: rowsOutput(
       z.object({
+        // Additive: implied by a single-schema listing, ambiguous under '*'.
+        schema: z.string().describe("The schema the view lives in."),
         name: z.string(),
         // The CASE has no ELSE, but the relkind filter admits only 'v' and 'm',
         // so it can never fall through to NULL.
         type: z.enum(["view", "materialized_view"]),
         definition: z.string().describe("Reconstructed view body from pg_get_viewdef."),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct callers -- see pg_list_tables above.
       const {
-        schema = "public",
+        schema: rawSchema = "public",
         includeMaterialized = true,
+        pattern = "%",
         limit = 200,
       } = input as {
         schema?: string;
         includeMaterialized?: boolean;
+        pattern?: string;
         limit?: number;
       };
+      const schema = isAllSchemas(rawSchema) ? ALL_SCHEMAS : rawSchema;
       const kinds = includeMaterialized ? "('v', 'm')" : "('v')";
-      return runInternal<{ name: string; type: string; definition: string }>(
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const res = await runInternal<{ schema: string; name: string; type: string; definition: string }>(
         `SELECT
+           n.nspname AS schema,
            c.relname AS name,
            CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized_view' END AS type,
            pg_catalog.pg_get_viewdef(c.oid, true) AS definition
          FROM pg_catalog.pg_class c
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1
+         WHERE ${schemaPredicate("n.nspname")}
            AND c.relkind IN ${kinds}
-         ORDER BY c.relname
+           AND c.relname ILIKE $3
+         ORDER BY n.nspname, c.relname
          LIMIT $2`,
-        [schema, limit],
+        [schema, limit + 1, pattern],
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 
   {
     name: "pg_list_functions",
     description:
-      "List functions, procedures, and aggregates in a schema. Returns name, arguments, return type, " +
-      "kind (function/procedure/aggregate/window), and implementation language. " +
-      "Results are capped at `limit` (default 200, max 1000), ordered by name.",
+      "List functions, procedures, and aggregates in a schema -- or across every non-system schema. " +
+      "Returns `schema`, name, arguments, return type, kind (function/procedure/aggregate/window), " +
+      "and implementation language. `schema` defaults to 'public'; pass '*' ('all' is accepted as an " +
+      "alias) for every non-system schema, with rows ordered by schema, name and oid. `pattern` " +
+      "narrows by routine name (case-insensitive LIKE). " +
+      "Results are capped at `limit` (default 200, max 1000), ordered by name; when the cap cut " +
+      "rows, `truncated: true` is set. Returns `{rows, truncated?}`.",
     annotations: {
       title: "List functions and procedures",
       readOnlyHint: true,
@@ -720,7 +1039,8 @@ export const schemaTools = [
       openWorldHint: true,
     },
     inputSchema: z.object({
-      schema: identSchema.default("public").describe("Schema name (defaults to 'public')."),
+      schema: schemaInputField,
+      pattern: namePatternInputField,
       limit: z
         .number()
         .int()
@@ -731,6 +1051,8 @@ export const schemaTools = [
     }),
     outputSchema: rowsOutput(
       z.object({
+        // Additive: implied by a single-schema listing, ambiguous under '*'.
+        schema: z.string().describe("The schema the routine lives in."),
         name: z.string(),
         arguments: z.string().describe("Reconstructed argument list; empty string for a zero-argument routine."),
         // NULLABLE: pg_get_function_result returns NULL for a PROCEDURE (it has
@@ -741,13 +1063,20 @@ export const schemaTools = [
         kind: z.string().describe("function | procedure | aggregate | window, or the raw prokind."),
         language: z.string(),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct callers -- see pg_list_tables above.
-      const { schema = "public", limit = 200 } = input as { schema?: string; limit?: number };
+      const {
+        schema: rawSchema = "public",
+        pattern = "%",
+        limit = 200,
+      } = input as { schema?: string; pattern?: string; limit?: number };
+      const schema = isAllSchemas(rawSchema) ? ALL_SCHEMAS : rawSchema;
       // `return_type` is `string | null`: pg_get_function_result yields NULL for
       // a procedure, and prokind 'p' is one of the kinds this query returns.
-      return runInternal<{
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const res = await runInternal<{
+        schema: string;
         name: string;
         arguments: string;
         return_type: string | null;
@@ -755,6 +1084,7 @@ export const schemaTools = [
         language: string;
       }>(
         `SELECT
+           n.nspname AS schema,
            p.proname AS name,
            pg_catalog.pg_get_function_arguments(p.oid) AS arguments,
            pg_catalog.pg_get_function_result(p.oid) AS return_type,
@@ -769,11 +1099,21 @@ export const schemaTools = [
          FROM pg_catalog.pg_proc p
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
          JOIN pg_catalog.pg_language l ON l.oid = p.prolang
-         WHERE n.nspname = $1
-         ORDER BY p.proname, p.oid
+         WHERE ${schemaPredicate("n.nspname")}
+           AND p.proname ILIKE $3
+         ORDER BY n.nspname, p.proname, p.oid
          LIMIT $2`,
-        [schema, limit],
+        [schema, limit + 1, pattern],
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 

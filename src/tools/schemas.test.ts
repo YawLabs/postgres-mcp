@@ -32,10 +32,13 @@ type DescribeQuery =
   | "referencedBy"
   | "partitionParent"
   | "partitionChildren"
+  | "triggers"
+  | "policies"
+  | "storage"
   | "unknown";
 
 /**
- * Which of the nine fanout sub-queries a SQL string is. Ordered so the
+ * Which of the twelve fanout sub-queries a SQL string is. Ordered so the
  * overlapping catalogs cannot be confused: the indexes query also selects
  * indisprimary, and both partition queries filter on relispartition.
  */
@@ -48,6 +51,9 @@ function categorize(sql: string): DescribeQuery {
   if (sql.includes("AS foreign_table")) return "foreignKeys";
   if (sql.includes("relpartbound")) return "partitionChildren";
   if (sql.includes("child.relispartition")) return "partitionParent";
+  if (sql.includes("pg_get_triggerdef")) return "triggers";
+  if (sql.includes("pg_catalog.pg_policies")) return "policies";
+  if (sql.includes("pg_total_relation_size")) return "storage";
   if (sql.includes("CASE c.relkind")) return "kind";
   return "unknown";
 }
@@ -150,7 +156,7 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
   // published.
   useStubbedPool();
 
-  it("issues exactly the nine documented fanout sub-queries", async () => {
+  it("issues exactly the twelve documented fanout sub-queries", async () => {
     installStub(180_000);
     const res = (await pgDescribeTable.handler({ schema: "public", table: "t" })) as DescribeResponse;
     assert.equal(res.ok, true);
@@ -165,8 +171,11 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
       "kind",
       "partitionChildren",
       "partitionParent",
+      "policies",
       "primaryKey",
       "referencedBy",
+      "storage",
+      "triggers",
     ]);
   });
 
@@ -329,6 +338,60 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
   });
 
   // ───────────────────────────────────────────────────────────────────────
+  // A columns sub-query failure short-circuits (schemas.ts `if (!cols.ok)
+  // return cols`): the failure envelope comes back as-is, with nothing from
+  // the success shape alongside it.
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("a columns sub-query failure returns { ok: false, error } and nothing from the success shape", async () => {
+    installStub(180_000, { columns: new Error("permission denied for table pg_attribute") });
+    const res = (await pgDescribeTable.handler({ schema: "public", table: "t" })) as unknown as Record<string, unknown>;
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "permission denied for table pg_attribute");
+    assert.equal("data" in res, false, `a failure must not carry data: ${JSON.stringify(res)}`);
+    for (const leaked of ["columns", "primary_key", "foreign_keys", "indexes", "_warnings", "kind", "schema"]) {
+      assert.equal(leaked in res, false, `${leaked} leaked into the failure response`);
+    }
+    for (const key of Object.keys(res)) {
+      assert.ok(
+        ["ok", "error", "serverError", "code"].includes(key),
+        `unexpected key ${key} in the failure envelope: ${JSON.stringify(res)}`,
+      );
+    }
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Serialization. The twelve sub-queries share ONE client and are awaited
+  // one at a time (schemas.ts:801-836): a Promise.all fan-out makes pg warn
+  // "Calling client.query() when the client is already executing a query".
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("issues the twelve sub-queries one at a time on the shared client (max 1 in flight)", async () => {
+    stubPoolQuery(async (text) => ({
+      rows: text.includes("server_version_num") ? [{ v: "180000" }] : [],
+    }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let queries = 0;
+    const client = stubClient(async (sql: string) => {
+      queries += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      // A real round-trip yields to the event loop; a Promise.all fan-out
+      // would overlap here and push maxInFlight above 1.
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight -= 1;
+      return { rows: rowsFor(sql) };
+    });
+    stubConnect(() => client);
+
+    const res = (await pgDescribeTable.handler({ table: "t" })) as DescribeResponse;
+    assert.equal(res.ok, true, res.error);
+    assert.equal(queries, 12, "all twelve sub-queries should have run");
+    assert.equal(maxInFlight, 1, "the fanout must be sequential on the shared client");
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
   // The description is the only thing an agent reads before calling. It used
   // to file `validated` under "PostgreSQL 18+", so an agent on PG15-17 had no
   // reason to look at the one field that flags a NOT VALID constraint there.
@@ -410,7 +473,7 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
     // bind undefined into `n.nspname = $1` -- which matches nothing and
     // reports as "Table undefined.t not found." rather than describing
     // public.t.
-    assert.equal(seen.length, 9);
+    assert.equal(seen.length, 12);
     for (const q of seen) {
       assert.deepEqual(q.params, ["public", "t"], `${categorize(q.sql)} should bind the re-applied default`);
     }
@@ -531,6 +594,7 @@ describe("pg_describe_table version gating (stubbed connect, no live DB)", () =>
 // ─────────────────────────────────────────────────────────────────────────
 
 describe("pg_list_views / pg_list_functions / pg_list_extensions limit (stubbed pool, no live DB)", () => {
+  const pgListTables = schemaTools.find((t) => t.name === "pg_list_tables")!;
   const pgListViews = schemaTools.find((t) => t.name === "pg_list_views")!;
   const pgListFunctions = schemaTools.find((t) => t.name === "pg_list_functions")!;
   const pgListExtensions = schemaTools.find((t) => t.name === "pg_list_extensions")!;
@@ -551,18 +615,18 @@ describe("pg_list_views / pg_list_functions / pg_list_extensions limit (stubbed 
 
   it("pg_list_views binds limit as $2 after the schema", async () => {
     const { sql, params } = await runAndCapture(pgListViews, {});
-    assert.match(sql, /ORDER BY c\.relname\n\s+LIMIT \$2/);
-    assert.deepEqual(params, ["public", 200]);
+    assert.match(sql, /ORDER BY n\.nspname, c\.relname\n\s+LIMIT \$2/);
+    assert.deepEqual(params, ["public", 201, "%"]);
     const explicit = await runAndCapture(pgListViews, { limit: 5 });
-    assert.deepEqual(explicit.params, ["public", 5]);
+    assert.deepEqual(explicit.params, ["public", 6, "%"]);
   });
 
   it("pg_list_functions binds limit as $2 after the schema", async () => {
     const { sql, params } = await runAndCapture(pgListFunctions, {});
-    assert.match(sql, /ORDER BY p\.proname, p\.oid\n\s+LIMIT \$2/);
-    assert.deepEqual(params, ["public", 200]);
+    assert.match(sql, /ORDER BY n\.nspname, p\.proname, p\.oid\n\s+LIMIT \$2/);
+    assert.deepEqual(params, ["public", 201, "%"]);
     const explicit = await runAndCapture(pgListFunctions, { limit: 5 });
-    assert.deepEqual(explicit.params, ["public", 5]);
+    assert.deepEqual(explicit.params, ["public", 6, "%"]);
   });
 
   it("pg_list_extensions binds limit as $1 and defaults to 200 for bare direct calls", async () => {
@@ -587,4 +651,78 @@ describe("pg_list_views / pg_list_functions / pg_list_extensions limit (stubbed 
       assert.equal(tool.inputSchema.safeParse({ limit: 0 }).success, false);
     });
   }
+
+  // ───────────────────────────────────────────────────────────────────────
+  // pg_list_tables has its own, wider limit (1..10000) -- it is the one list
+  // tool that paginates with `offset`. These pin the bounds and the empty-
+  // pattern rejection on all three pattern-taking list tools.
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("pg_list_tables bounds limit 1..10000 (not 1..1000 like the other list tools)", () => {
+    assert.equal(pgListTables.inputSchema.safeParse({ limit: 10_000 }).success, true);
+    assert.equal(pgListTables.inputSchema.safeParse({ limit: 10_001 }).success, false);
+    assert.equal(pgListTables.inputSchema.safeParse({ limit: 0 }).success, false);
+    // 1001 is valid here, unlike pg_list_views / pg_list_functions.
+    assert.equal(pgListTables.inputSchema.safeParse({ limit: 1001 }).success, true);
+  });
+
+  it("pg_list_tables defaults limit to 500 in the schema", () => {
+    const parsed = pgListTables.inputSchema.safeParse({});
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal(parsed.data?.limit, 500);
+  });
+
+  for (const [name, tool] of [
+    ["pg_list_tables", pgListTables],
+    ["pg_list_views", pgListViews],
+    ["pg_list_functions", pgListFunctions],
+  ] as const) {
+    it(`${name}: pattern min(1) rejects the empty string`, () => {
+      assert.equal(tool.inputSchema.safeParse({ pattern: "" }).success, false);
+      assert.equal(tool.inputSchema.safeParse({ pattern: "%" }).success, true);
+      const parsed = tool.inputSchema.safeParse({});
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      assert.equal(parsed.data?.pattern, "%", "the default pattern is the match-everything wildcard");
+    });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// pg_list_tables: the LIKE pattern is bound as an ILIKE parameter, so the
+// wildcard semantics are whatever postgres reads from the bound string -- the
+// handler must pass the caller's pattern through verbatim (no escaping, no
+// re-writing of `%` / `_` / `\_`).
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("pg_list_tables pattern binding (stubbed pool, no live DB)", () => {
+  useStubbedPool();
+  const pgListTables = schemaTools.find((t) => t.name === "pg_list_tables")!;
+
+  it("a pattern matching nothing returns { rows: [] } with truncated absent", async () => {
+    stubPoolQuery(async () => ({ rows: [] }));
+    const res = (await pgListTables.handler({ pattern: "no_such_table_xyz" } as never)) as {
+      ok: boolean;
+      data?: { rows: unknown[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.data?.rows, []);
+    assert.equal("truncated" in (res.data ?? {}), false, "an empty result is not truncated");
+    assert.equal(pgListTables.outputSchema.safeParse(res.data).success, true);
+  });
+
+  it("binds the pattern verbatim: `user_%` as ILIKE $4 and `\\_` escape untouched", async () => {
+    let sql = "";
+    let params: unknown[] = [];
+    stubPoolQuery(async (text, p) => {
+      sql = text;
+      params = p;
+      return { rows: [] };
+    });
+    await pgListTables.handler({ pattern: "user_%" } as never);
+    assert.match(sql, /c\.relname ILIKE \$4/);
+    assert.equal(params[3], "user_%", "the LIKE wildcards must reach postgres unchanged");
+
+    await pgListTables.handler({ pattern: "user\\_%" } as never);
+    assert.equal(params[3], "user\\_%", "the `\\_` escape must pass through unchanged");
+  });
 });

@@ -47,3 +47,28 @@ export const warningsField = z.array(z.string()).optional();
 export function rowsOutput<Row extends z.ZodType>(row: Row): z.ZodObject<{ rows: z.ZodArray<Row> }> {
   return z.object({ rows: z.array(row) });
 }
+
+/**
+ * `truncated`: the convention pg_show_settings established for a capped list.
+ * Present and true ONLY when the `limit` cap cut rows, so the key's absence
+ * (never `truncated: false`) is the "complete list" signal. Truncation is
+ * MEASURED by fetching limit + 1 rows and slicing, never guessed from
+ * `rows.length === limit`, so a result ending exactly on the cap stays
+ * untruncated.
+ */
+export function truncatedField(what: string, knob = "`limit`"): z.ZodOptional<z.ZodBoolean> {
+  return z
+    .boolean()
+    .optional()
+    .describe(`Present and true only when the ${knob} cap cut rows from ${what} -- raise ${knob} to see the rest.`);
+}
+
+/**
+ * Apply the `limit` cap to rows fetched with `LIMIT limit + 1`. Truncation is
+ * true only when the extra row actually came back, so a result that happens to
+ * end exactly on the cap is NOT reported as truncated.
+ */
+export function capRows<Row>(fetched: Row[], limit: number): { rows: Row[]; truncated: boolean } {
+  const truncated = fetched.length > limit;
+  return { rows: truncated ? fetched.slice(0, limit) : fetched, truncated };
+}

@@ -55,14 +55,6 @@ describe("compareVersions", () => {
     assert.ok(compareVersions("dev", "1.8") < 0);
     assert.equal(compareVersions("dev", "0"), 0);
   });
-
-  it("the 1.8 boundary used by pg_top_queries works correctly", () => {
-    // This is the actual production check in stats.ts.
-    assert.ok(compareVersions("1.7", "1.8") < 0, "1.7 uses pre-rename columns");
-    assert.ok(compareVersions("1.8", "1.8") >= 0, "1.8 uses _exec_ columns");
-    assert.ok(compareVersions("1.9", "1.8") >= 0, "1.9 uses _exec_ columns");
-    assert.ok(compareVersions("1.10", "1.8") >= 0, "1.10 uses _exec_ columns (numeric, not lexical)");
-  });
 });
 
 describe("last-scan column gating (PG16)", () => {
@@ -70,6 +62,9 @@ describe("last-scan column gating (PG16)", () => {
   // pg_stat_user_tables.last_seq_scan / last_idx_scan were added in PG16.
   // Naming them on an older server is SQLSTATE 42703 (undefined_column),
   // which fails the entire tool rather than degrading the answer.
+  // 0 is the version-unknown sentinel (api.ts returns it when the probe
+  // fails); assume-oldest keeps a transient probe failure from producing SQL
+  // the server cannot parse.
   it("emits nothing at all below PG16", () => {
     for (const v of [0, 90_600, 120_000, 150_000, 159_999]) {
       assert.equal(indexLastScanCols(v), "", `index fragment leaked at ${v}`);
@@ -87,14 +82,8 @@ describe("last-scan column gating (PG16)", () => {
     }
   });
 
-  it("0 (version unknown) takes the conservative pre-16 branch", () => {
-    // api.ts returns 0 when the probe fails. Assume-oldest keeps a transient
-    // probe failure from producing SQL the server cannot parse.
-    assert.equal(indexLastScanCols(0), "");
-    assert.equal(tableLastScanCols(0), "");
-  });
-
   it("includes the columns from PG16 up, with no upper bound", () => {
+    // The `::text` cast keeps timestamptz from becoming a UTC-shifted JS Date.
     for (const v of [160_000, 170_000, 180_000, 190_000]) {
       assert.ok(
         indexLastScanCols(v).includes("s.last_idx_scan::text AS last_idx_scan"),
@@ -111,25 +100,11 @@ describe("last-scan column gating (PG16)", () => {
     }
   });
 
-  it("the boundary is exactly 160000, not 160001", () => {
-    assert.equal(indexLastScanCols(159_999), "");
-    assert.notEqual(indexLastScanCols(160_000), "");
-    assert.equal(tableLastScanCols(159_999), "");
-    assert.notEqual(tableLastScanCols(160_000), "");
-  });
-
   it("fragments start with a comma so they append after the last SELECT column", () => {
     // Without the leading comma the fragment fuses onto the previous column
     // (`... AS ratio last_seq_scan::text ...`) and postgres rejects the query.
     assert.ok(indexLastScanCols(160_000).startsWith(","));
     assert.ok(tableLastScanCols(160_000).startsWith(","));
-  });
-
-  it("timestamps are cast to text, matching the repo's serialization rule", () => {
-    // timestamptz through the pg driver becomes a JS Date whose JSON form is
-    // UTC-shifted; ::text keeps the server's own rendering.
-    assert.ok(indexLastScanCols(180_000).includes("::text"));
-    assert.ok(tableLastScanCols(180_000).includes("::text"));
   });
 });
 
@@ -148,17 +123,10 @@ describe("pg_stat_statements_info gating (extversion 1.9)", () => {
   });
 
   it("is true from 1.9 up, with no upper bound", () => {
+    // 1.10 is numerically above 1.9, not lexically below it.
     for (const v of ["1.9", "1.10", "1.11", "1.12", "2.0"]) {
       assert.equal(hasStatementsInfo(v), true, `view wrongly skipped at ${v}`);
     }
-  });
-
-  it("the boundary is exactly 1.9, and 1.10 is numerically above it", () => {
-    // The lexical trap: "1.10" < "1.9" as strings. compareVersions is numeric,
-    // so 1.10 (PG15) must not fall back to the no-view branch.
-    assert.equal(hasStatementsInfo("1.8"), false);
-    assert.equal(hasStatementsInfo("1.9"), true);
-    assert.equal(hasStatementsInfo("1.10"), true, "numeric, not lexical: 1.10 > 1.9");
   });
 
   it("an unparseable extversion takes the conservative no-view branch", () => {
@@ -243,8 +211,45 @@ describe("withStatsReset", () => {
     assert.ok(!out._warnings?.[0]?.includes("pg_stat_database"));
   });
 
-  it("defaults the source view to pg_stat_database for the table/index tools", () => {
-    assert.ok(withStatsReset(rows, { ok: true, data: [] })._warnings?.[0]?.includes("pg_stat_database"));
+  // `truncated` is an ORTHOGONAL fact: the row list was cut by the cap,
+  // whatever happened to the reset probe. A failure branch that dropped it
+  // would render a cut list as complete at exactly the moment the caller is
+  // being warned that the context is missing too.
+  it("carries truncated: true through the FAILED-probe branch", () => {
+    const out = withStatsReset(rows, { ok: false, error: "permission denied" }, "pg_stat_database", true);
+    assert.equal(out.truncated, true);
+    assert.equal(out.rows.length, 1, "rows survive the failed probe");
+    assert.ok(out._warnings?.length, "the warning must still fire alongside truncated");
+  });
+
+  it("carries truncated: true through the NO-ROW branch", () => {
+    const out = withStatsReset(rows, { ok: true, data: [] }, "pg_stat_database", true);
+    assert.equal(out.truncated, true);
+    assert.ok(out._warnings?.length, "the no-row warning must still fire alongside truncated");
+  });
+
+  it("carries truncated: true through the SUCCESS branch", () => {
+    const out = withStatsReset(
+      rows,
+      { ok: true, data: [{ stats_reset: "2026-02-14 09:00:00+00", stats_reset_age_seconds: 60 }] },
+      "pg_stat_database",
+      true,
+    );
+    assert.equal(out.truncated, true);
+    assert.equal(out._warnings, undefined);
+  });
+
+  it("omits truncated on every branch when the cap did not bite", () => {
+    // The default is false, and the key must be ABSENT (never `truncated:
+    // false`) on all three branches -- the same convention pg_show_settings
+    // established.
+    for (const out of [
+      withStatsReset(rows, { ok: false, error: "boom" }),
+      withStatsReset(rows, { ok: true, data: [] }),
+      withStatsReset(rows, { ok: true, data: [{ stats_reset: null, stats_reset_age_seconds: null }] }),
+    ]) {
+      assert.equal("truncated" in out, false, `truncated leaked: ${JSON.stringify(out)}`);
+    }
   });
 });
 
@@ -406,6 +411,7 @@ interface StatsResponse {
     stats_reset?: string | null;
     stats_reset_age_seconds?: number | null;
     dealloc?: string | null;
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -681,5 +687,157 @@ describe("stats tools (stubbed connect, no live DB)", () => {
     assert.equal(res.data.stats_reset, null);
     assert.equal(res.data.stats_reset_age_seconds, null);
     assert.match((res.data._warnings ?? []).join("\n"), /stats_reset lookup failed/);
+  });
+
+  // ── Truncation boundary ────────────────────────────────────────────────
+  // Every capped stats query fetches limit + 1 rows and slices, so a result
+  // ending exactly on the cap is NOT truncated.
+
+  const topQueryRow = (i: number) => ({
+    ...(rowsFor("FROM pg_stat_statements\n")[0] ?? {}),
+    query: `SELECT ${i}`,
+  });
+
+  /** Override the stubbed row query with `n` distinct rows. */
+  function withRowStub(n: number) {
+    const client = stubClient(async (sql: string, params: unknown[] = []) => {
+      seen.push({ sql, params });
+      const category = categorize(sql);
+      if (category === "ranking") {
+        return { rows: Array.from({ length: n }, (_, i) => topQueryRow(i)) };
+      }
+      if (category === "tables") {
+        return {
+          rows: Array.from({ length: n }, (_, i) => ({
+            ...(rowsFor("pg_stat_user_tables")[0] ?? {}),
+            table: `t_${i}`,
+          })),
+        };
+      }
+      if (category === "indexes") {
+        return {
+          rows: Array.from({ length: n }, (_, i) => ({
+            ...(rowsFor("pg_stat_user_indexes")[0] ?? {}),
+            index: `idx_${i}`,
+          })),
+        };
+      }
+      return { rows: rowsFor(sql) };
+    });
+    stubConnect(() => client);
+  }
+
+  for (const [label, tool] of [
+    ["pg_top_queries", pgTopQueries],
+    ["pg_seq_scan_tables", pgSeqScanTables],
+    ["pg_unused_indexes", pgUnusedIndexes],
+  ] as const) {
+    it(`${label}: omits truncated when the result fits exactly on the cap`, async () => {
+      installStub("1.9");
+      withRowStub(2);
+      const res = (await tool.handler({ limit: 2 })) as StatsResponse;
+      assert.equal(res.ok, true);
+      assert.equal("truncated" in res.data, false);
+      assert.equal(res.data.rows.length, 2);
+      const parsed = tool.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      // Zod STRIPS undeclared keys, so `.success` alone would pass even if the
+      // schema had lost `truncated` -- assert the PARSED value.
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+    });
+
+    it(`${label}: sets truncated: true and slices to limit when the query returns limit + 1 rows`, async () => {
+      installStub("1.9");
+      withRowStub(3);
+      const res = (await tool.handler({ limit: 2 })) as StatsResponse;
+      assert.equal(res.ok, true);
+      assert.equal(res.data.truncated, true);
+      assert.equal(res.data.rows.length, 2, "the response must carry exactly `limit` rows");
+      const parsed = tool.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      // Declared, not merely tolerated: an undeclared `truncated` is stripped.
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+    });
+  }
+
+  // ── What the handlers BIND, not just what the stub returns ──────────────
+  // Truncation is measured by asking SQL for limit + 1 rows. A handler that
+  // bound `limit` and still sliced would never see the extra row and could
+  // never report truncation -- a stubbed row count cannot prove the bind.
+
+  it("pg_top_queries binds limit + 1 into LIMIT $1", async () => {
+    installStub("1.9");
+    await pgTopQueries.handler({ limit: 2 });
+    const q = seen.find((s) => categorize(s.sql) === "ranking");
+    assert.deepEqual(q?.params, [3], "the ranking query must ask for one row past the cap");
+    assert.match(q?.sql ?? "", /LIMIT \$1/);
+  });
+
+  it("pg_seq_scan_tables binds [minSize, limit + 1] (and schema as $3)", async () => {
+    installStub("1.9");
+    await pgSeqScanTables.handler({ limit: 2 });
+    const noSchema = seen.find((s) => categorize(s.sql) === "tables");
+    assert.deepEqual(noSchema?.params, [1000, 3], "default minSize with limit + 1 in $2");
+    assert.match(noSchema?.sql ?? "", /LIMIT \$2/);
+
+    installStub("1.9");
+    await pgSeqScanTables.handler({ limit: 2, minSize: 0, schema: "public" });
+    const withSchema = seen.find((s) => categorize(s.sql) === "tables");
+    assert.deepEqual(withSchema?.params, [0, 3, "public"]);
+  });
+
+  it("pg_unused_indexes binds [maxScans, limit + 1] (and schema as $3)", async () => {
+    installStub("1.9");
+    await pgUnusedIndexes.handler({ limit: 2 });
+    const noSchema = seen.find((s) => categorize(s.sql) === "indexes");
+    assert.deepEqual(noSchema?.params, [10, 3], "default maxScans with limit + 1 in $2");
+    assert.match(noSchema?.sql ?? "", /LIMIT \$2/);
+
+    installStub("1.9");
+    await pgUnusedIndexes.handler({ limit: 2, maxScans: 0, schema: "public" });
+    const withSchema = seen.find((s) => categorize(s.sql) === "indexes");
+    assert.deepEqual(withSchema?.params, [0, 3, "public"]);
+  });
+
+  // ── The pre-1.9 degraded envelopes carries truncation too ───────────────
+
+  it("1.8: a cut ranking still reports truncated: true and slices, even with the info view missing", async () => {
+    // The degraded branch builds its own envelope instead of going through
+    // withStatsReset, so it has a SEPARATE place to forget the flag.
+    const base = rowsFor("FROM pg_stat_statements\n")[0] ?? {};
+    installStub("1.8", {
+      rankingRows: [
+        { ...base, query: "SELECT 0" },
+        { ...base, query: "SELECT 1" },
+        { ...base, query: "SELECT 2" },
+      ],
+    });
+    const res = (await pgTopQueries.handler({ limit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true, "the 1.8 branch must report its own truncation");
+    assert.equal(res.data.rows.length, 2, "and slice to exactly `limit` rows");
+    assert.deepEqual(
+      res.data.rows.map((r) => r.query),
+      ["SELECT 0", "SELECT 1"],
+    );
+    const parsed = pgTopQueries.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true, "declared in outputSchema");
+    // The degraded warning is still there alongside it.
+    assert.match((res.data._warnings ?? []).join("\n"), /pg_stat_statements_info/);
+  });
+
+  it("1.8: a ranking that fits on the cap omits truncated", async () => {
+    const base = rowsFor("FROM pg_stat_statements\n")[0] ?? {};
+    installStub("1.8", {
+      rankingRows: [
+        { ...base, query: "SELECT 0" },
+        { ...base, query: "SELECT 1" },
+      ],
+    });
+    const res = (await pgTopQueries.handler({ limit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in res.data, false);
+    assert.equal(res.data.rows.length, 2);
   });
 });

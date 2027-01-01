@@ -17,6 +17,8 @@ import {
   getSslConfig,
   getStatementTimeoutMs,
   isWritesAllowed,
+  RAW_TEMPORAL_TYPE_OIDS,
+  runBatch,
   runReadOnly,
   runReadWrite,
   runReadWriteRollback,
@@ -24,6 +26,7 @@ import {
   safeResolveTypeNames,
   shareShutdown,
   shutdown,
+  splitSqlStatements,
   stripSslDsnParams,
   toQueryResult,
 } from "./api.js";
@@ -1963,5 +1966,749 @@ describe("request cancellation", () => {
     assert.equal(res.ok, false);
     assert.match(res.error ?? "", /cancelled by the client before the statement was sent/);
     assert.equal(connects, 0, "no connection should have been checked out");
+  });
+});
+
+describe("raw text for date and timestamp without time zone (pg-types parsers)", () => {
+  // pg keeps ONE process-wide pg-types registry, so these pin exactly what a
+  // result column of each OID comes back as, through the same getTypeParser
+  // node-pg calls per value.
+  const parse = (oid: number, value: string | null): unknown =>
+    (pg.types.getTypeParser as unknown as (id: number, format?: string) => (v: string | null) => unknown)(
+      oid,
+      "text",
+    )(value);
+
+  it("installs the raw parsers for the scalar and array temporal OIDs", () => {
+    assert.deepEqual(RAW_TEMPORAL_TYPE_OIDS, { date: 1082, timestamp: 1114, dateArray: 1182, timestampArray: 1115 });
+    for (const oid of Object.values(RAW_TEMPORAL_TYPE_OIDS)) {
+      const parser = (pg.types.getTypeParser as unknown as (id: number, format?: string) => (v: string) => unknown)(
+        oid,
+        "text",
+      );
+      assert.equal(typeof parser, "function");
+      // not a plain text pass-through: the array parsers split the literal.
+      if (oid === 1182 || oid === 1115) assert.deepEqual(parser("{x}"), ["x"]);
+    }
+  });
+
+  it("DATE (1082) comes back as the exact string postgres printed, not a Date", () => {
+    assert.equal(parse(1082, "2026-03-01"), "2026-03-01");
+    assert.equal(typeof parse(1082, "2026-03-01"), "string");
+    assert.equal(parse(1082, null), null);
+  });
+
+  it("TIMESTAMP WITHOUT TIME ZONE (1114) keeps the raw text, including fractional seconds", () => {
+    assert.equal(parse(1114, "2026-03-01 12:34:56.789"), "2026-03-01 12:34:56.789");
+    assert.equal(typeof parse(1114, "2026-03-01 12:34:56.789"), "string");
+    assert.equal(parse(1114, "2026-03-01 00:00:00"), "2026-03-01 00:00:00");
+    assert.equal(parse(1114, null), null);
+  });
+
+  it("DATE[] (1182) comes back as an array of raw text, preserving NULL elements", () => {
+    assert.deepEqual(parse(1182, '{2026-03-01,"2026-03-02",NULL}'), ["2026-03-01", "2026-03-02", null]);
+    assert.deepEqual(parse(1182, "{}"), []);
+    assert.equal(parse(1182, null), null);
+  });
+
+  it("TIMESTAMP[] (1115) comes back as an array of raw text", () => {
+    assert.deepEqual(parse(1115, '{"2026-03-01 12:34:56.789","2026-03-02 00:00:00"}'), [
+      "2026-03-01 12:34:56.789",
+      "2026-03-02 00:00:00",
+    ]);
+    assert.equal(parse(1115, null), null);
+  });
+
+  it("leaves timestamptz (1184) as the driver's Date -- it IS an instant", () => {
+    assert.ok(parse(1184, "2026-03-01 12:34:56+02") instanceof Date);
+  });
+});
+
+describe("toQueryResult truncation flag", () => {
+  const field = (name: string) => ({ name, dataTypeID: 23 }) as pg.FieldDef;
+  const make = (rows: Record<string, unknown>[], rowCount: number | null = rows.length) =>
+    ({ rows, fields: [field("n")], command: "SELECT", rowCount }) as unknown as pg.QueryResult;
+
+  it("sets truncated: true and slices to the cap when the cursor fetched cap+1 rows", () => {
+    const out = toQueryResult(make([{ n: 1 }, { n: 2 }, { n: 3 }], 3), 2, {}, true);
+    assert.deepEqual(out.rows, [{ n: 1 }, { n: 2 }]);
+    assert.equal(out.truncated, true);
+    assert.equal(out.rowCount, 2, "the cursor path reports the rows it returned, not the probe row");
+  });
+
+  it("omits truncated at the exact boundary (rows == cap)", () => {
+    const out = toQueryResult(make([{ n: 1 }, { n: 2 }]), 2, {}, true);
+    assert.equal(out.rows.length, 2);
+    assert.equal("truncated" in out, false);
+    assert.equal(out.truncated, undefined);
+  });
+
+  it("keeps the affected-row count on the direct path even when the rows were truncated", () => {
+    const out = toQueryResult(make([{ n: 1 }], 10), 1, {}, false);
+    assert.equal(out.truncated, undefined, "one row against a cap of one is not truncated");
+    const out2 = toQueryResult(make([{ n: 1 }, { n: 2 }], 10), 1, {}, false);
+    assert.equal(out2.truncated, true);
+    assert.equal(out2.rowCount, 10, "affected rows are not rewritten on the direct-exec path");
+  });
+});
+
+describe("per-call limits: clamp and SET LOCAL statement_timeout (fake client)", () => {
+  const ENV_KEYS = ["DATABASE_URL", "POSTGRES_MAX_ROWS", "POSTGRES_STATEMENT_TIMEOUT_MS", "ALLOW_WRITES"] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  const originalPoolConnect = pg.Pool.prototype.connect;
+  const originalPoolQuery = pg.Pool.prototype.query;
+  let seen: SeenStatement[] = [];
+
+  function useClient(respond: (s: SeenStatement) => unknown = () => undefined): void {
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const s: SeenStatement =
+          typeof config === "string"
+            ? { text: config, values: undefined, queryMode: undefined }
+            : {
+                text: (config as { text: string }).text,
+                values: (config as { values?: unknown[] }).values,
+                queryMode: (config as { queryMode?: string }).queryMode,
+              };
+        seen.push(s);
+        const answer = respond(s);
+        if (answer !== undefined) return answer;
+        if (s.text.startsWith("SELECT pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        if (s.text.startsWith("FETCH")) return { rows: [{ n: 1 }], fields: [], command: "FETCH", rowCount: 1 };
+        if (s.text.startsWith("SET statement_timeout") || s.text.startsWith("SET LOCAL statement_timeout")) {
+          return { rows: [], fields: [], command: "SET", rowCount: 0 };
+        }
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    pg.Pool.prototype.query = (() =>
+      Promise.resolve({ rows: [], fields: [], rowCount: 0 })) as unknown as typeof pg.Pool.prototype.query;
+  }
+
+  beforeEach(async () => {
+    for (const k of ENV_KEYS) savedEnv.set(k, process.env[k]);
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+    process.env.POSTGRES_MAX_ROWS = "10";
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "30000";
+    delete process.env.ALLOW_WRITES;
+    seen = [];
+    await shutdown();
+  });
+  afterEach(async () => {
+    pg.Pool.prototype.connect = originalPoolConnect;
+    pg.Pool.prototype.query = originalPoolQuery;
+    await shutdown();
+    for (const k of ENV_KEYS) {
+      const v = savedEnv.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const texts = () => seen.map((s) => s.text);
+
+  it("uses a lower max_rows as the row cap", async () => {
+    useClient((s) =>
+      s.text.startsWith("FETCH")
+        ? { rows: [{ n: 1 }, { n: 2 }, { n: 3 }], fields: [], command: "FETCH", rowCount: 3 }
+        : undefined,
+    );
+    const res = await runReadOnly("SELECT generate_series(1, 100)", [], {}, { max_rows: 2 });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(texts().includes("FETCH 3 FROM __pgmcp_cur"), JSON.stringify(texts()));
+    assert.equal(res.data?.rows.length, 2);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.limits, undefined, "no clamp, so no limits field");
+  });
+
+  it("clamps max_rows above POSTGRES_MAX_ROWS to the env cap and reports it in limits", async () => {
+    process.env.POSTGRES_MAX_ROWS = "5";
+    useClient((s) =>
+      s.text.startsWith("FETCH") ? { rows: [], fields: [], command: "FETCH", rowCount: 0 } : undefined,
+    );
+    const res = await runReadOnly("SELECT 1", [], {}, { max_rows: 500 });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(texts().includes("FETCH 6 FROM __pgmcp_cur"), JSON.stringify(texts()));
+    assert.deepEqual(res.data?.limits, { max_rows: 5, requested_max_rows: 500 });
+  });
+
+  it("installs a lower timeout_ms with SET LOCAL statement_timeout inside the transaction", async () => {
+    useClient();
+    const res = await runReadOnly("SELECT 1", [], {}, { timeout_ms: 250 });
+    assert.equal(res.ok, true, res.error);
+    const t = texts();
+    assert.ok(t.includes("SET LOCAL statement_timeout = 250"), JSON.stringify(t));
+    assert.ok(t.indexOf("BEGIN READ ONLY") < t.indexOf("SET LOCAL statement_timeout = 250"));
+    assert.equal(res.data?.limits, undefined);
+  });
+
+  it("clamps timeout_ms above POSTGRES_STATEMENT_TIMEOUT_MS and installs no SET LOCAL", async () => {
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "5000";
+    useClient();
+    const res = await runReadOnly("SELECT 1", [], {}, { timeout_ms: 999999 });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(!texts().some((s) => s.startsWith("SET LOCAL statement_timeout")), JSON.stringify(texts()));
+    assert.deepEqual(res.data?.limits, { timeout_ms: 5000, requested_timeout_ms: 999999 });
+  });
+
+  it("ignores a non-positive or fractional per-call request from a direct caller (Zod would reject it)", async () => {
+    useClient();
+    const res = await runReadOnly("SELECT 1", [], {}, { timeout_ms: 0, max_rows: 0 });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(!texts().some((s) => s.startsWith("SET LOCAL statement_timeout")), JSON.stringify(texts()));
+    assert.equal(res.data?.limits, undefined, "an ignored request is not a clamp");
+  });
+
+  it("ignores a FRACTIONAL max_rows from a direct caller and keeps the env cap as the FETCH bound", async () => {
+    useClient((s) =>
+      s.text.startsWith("DECLARE")
+        ? { rows: [], fields: [], command: "DECLARE", rowCount: 0 }
+        : s.text.startsWith("FETCH")
+          ? { rows: [{ n: 1 }], fields: [], command: "FETCH", rowCount: 1 }
+          : undefined,
+    );
+    const res = await runReadOnly("SELECT generate_series(1, 100)", [], {}, { max_rows: 2.5 });
+    assert.equal(res.ok, true, res.error);
+    // env cap is 10, so the bound is maxRows + 1 = 11. A fractional 2.5 honoured
+    // would have produced FETCH 3.5 (a server error), and a floored 2 would have
+    // produced FETCH 3.
+    assert.ok(texts().includes("FETCH 11 FROM __pgmcp_cur"), JSON.stringify(texts()));
+    assert.equal(res.data?.limits, undefined, "an ignored request is not a clamp");
+    assert.equal(res.data?.truncated, undefined, "one row against the env cap of 10 is not truncated");
+  });
+
+  it("ignores max_rows: 0 from a direct caller and keeps the env cap as the FETCH bound", async () => {
+    useClient((s) =>
+      s.text.startsWith("DECLARE")
+        ? { rows: [], fields: [], command: "DECLARE", rowCount: 0 }
+        : s.text.startsWith("FETCH")
+          ? { rows: [{ n: 1 }], fields: [], command: "FETCH", rowCount: 1 }
+          : undefined,
+    );
+    const res = await runReadOnly("SELECT generate_series(1, 100)", [], {}, { max_rows: 0 });
+    assert.equal(res.ok, true, res.error);
+    // max_rows: 0, if honoured, would have bounded the cursor at FETCH 1 and
+    // truncated every result to nothing.
+    assert.ok(texts().includes("FETCH 11 FROM __pgmcp_cur"), JSON.stringify(texts()));
+    assert.equal(res.data?.limits, undefined, "an ignored request is not a clamp");
+    assert.equal(res.data?.rows.length, 1);
+    assert.equal(res.data?.truncated, undefined);
+  });
+
+  it("applies timeout_ms and max_rows on the write path too", async () => {
+    process.env.ALLOW_WRITES = "1";
+    useClient();
+    const res = await runReadWrite("UPDATE t SET a = 1", [], { timeout_ms: 100, max_rows: 1 });
+    assert.equal(res.ok, true, res.error);
+    const t = texts();
+    assert.ok(t.indexOf("BEGIN") < t.indexOf("SET LOCAL statement_timeout = 100"));
+    assert.ok(t.includes("FETCH 2 FROM __pgmcp_cur"));
+  });
+});
+
+describe("splitSqlStatements", () => {
+  it("splits on top-level semicolons and trims", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 1; SELECT 2;"), ["SELECT 1", "SELECT 2"]);
+    assert.deepEqual(splitSqlStatements("  SELECT 1  ;\n  SELECT 2  "), ["SELECT 1", "SELECT 2"]);
+  });
+
+  it("drops empty statements and a trailing semicolon", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 1;;; ;"), ["SELECT 1"]);
+    assert.deepEqual(splitSqlStatements("; SELECT 1 ; "), ["SELECT 1"]);
+    assert.deepEqual(splitSqlStatements("   "), []);
+    assert.deepEqual(splitSqlStatements("-- just a comment"), []);
+  });
+
+  it("does not split on semicolons inside single-quoted strings (including '' escapes)", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 'a;b'; SELECT 'it''s; fine'"), [
+      "SELECT 'a;b'",
+      "SELECT 'it''s; fine'",
+    ]);
+  });
+
+  it("does not split on semicolons inside E'' strings with backslash escapes", () => {
+    assert.deepEqual(splitSqlStatements("SELECT E'a\\';b'; SELECT 2"), ["SELECT E'a\\';b'", "SELECT 2"]);
+    assert.deepEqual(splitSqlStatements("SELECT E'\\' ; still string'; SELECT 2"), [
+      "SELECT E'\\' ; still string'",
+      "SELECT 2",
+    ]);
+  });
+
+  it("does not split on semicolons inside quoted identifiers, including embedded double quotes", () => {
+    assert.deepEqual(splitSqlStatements('SELECT "a;b" FROM t; SELECT "weird"";col" FROM u'), [
+      'SELECT "a;b" FROM t',
+      'SELECT "weird"";col" FROM u',
+    ]);
+  });
+
+  it("keeps a dollar-quoted function body intact ($$ and $tag$)", () => {
+    const body = `CREATE FUNCTION f() RETURNS int AS $$
+BEGIN
+  RETURN 1;
+END;
+$$ LANGUAGE plpgsql; SELECT f()`;
+    assert.deepEqual(splitSqlStatements(body), [
+      `CREATE FUNCTION f() RETURNS int AS $$
+BEGIN
+  RETURN 1;
+END;
+$$ LANGUAGE plpgsql`,
+      "SELECT f()",
+    ]);
+    const tagged = "CREATE FUNCTION g() RETURNS int AS $body$ BEGIN RETURN 1; END; $body$ LANGUAGE plpgsql; SELECT 2";
+    assert.equal(splitSqlStatements(tagged).length, 2);
+    assert.match(splitSqlStatements(tagged)[0] ?? "", /\$body\$ BEGIN RETURN 1; END; \$body\$/);
+  });
+
+  it("does not treat $1 parameters as dollar-quote tags", () => {
+    assert.deepEqual(splitSqlStatements("SELECT $1; SELECT $2"), ["SELECT $1", "SELECT $2"]);
+  });
+
+  it("ignores semicolons inside line comments", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 1 -- ; not a split\n; SELECT 2"), [
+      "SELECT 1 -- ; not a split",
+      "SELECT 2",
+    ]);
+  });
+
+  it("ignores semicolons inside block comments, including nested ones", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 1 /* ; */; SELECT 2"), ["SELECT 1 /* ; */", "SELECT 2"]);
+    assert.deepEqual(splitSqlStatements("SELECT 1 /* outer /* inner ; */ still ; */ ; SELECT 2"), [
+      "SELECT 1 /* outer /* inner ; */ still ; */",
+      "SELECT 2",
+    ]);
+  });
+
+  it("does not split on a semicolon inside parentheses", () => {
+    assert.deepEqual(splitSqlStatements("CREATE RULE r AS ON INSERT TO t DO (a; b); SELECT 1"), [
+      "CREATE RULE r AS ON INSERT TO t DO (a; b)",
+      "SELECT 1",
+    ]);
+  });
+
+  it("leaves an unterminated dollar quote as one statement to the end", () => {
+    assert.deepEqual(splitSqlStatements("SELECT $$a; b"), ["SELECT $$a; b"]);
+  });
+
+  it("does not read a $ inside an identifier as a dollar-quote opener", () => {
+    // `a$b$c` is a legal postgres identifier: the `$` follows an identifier
+    // character, so it cannot open a dollar quote and the `;` still splits.
+    assert.deepEqual(splitSqlStatements("SELECT a$b$c FROM t; SELECT 2"), ["SELECT a$b$c FROM t", "SELECT 2"]);
+  });
+
+  it("does not split on semicolons inside X'', U&'', B'' and N'' literals", () => {
+    for (const literal of ["X'dead;beef'", "U&'a;b'", "B'01;01'", "N'a;b'"]) {
+      const script = `SELECT ${literal}; SELECT 2`;
+      assert.deepEqual(splitSqlStatements(script), [`SELECT ${literal}`, "SELECT 2"], script);
+    }
+  });
+
+  it("leaves an unterminated single-quoted string as one statement to the end", () => {
+    assert.deepEqual(splitSqlStatements("SELECT 'a; SELECT 2"), ["SELECT 'a; SELECT 2"]);
+  });
+
+  it("yields no statements for a script that is only a nested block comment", () => {
+    assert.deepEqual(splitSqlStatements("/* outer /* inner ; */ still ; */"), []);
+  });
+});
+
+describe("runBatch (recording fake client)", () => {
+  const ENV_KEYS = ["DATABASE_URL", "POSTGRES_MAX_ROWS", "POSTGRES_STATEMENT_TIMEOUT_MS", "ALLOW_WRITES"] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  const originalPoolConnect = pg.Pool.prototype.connect;
+  const originalPoolQuery = pg.Pool.prototype.query;
+  let seen: SeenStatement[] = [];
+
+  const pgError = (message: string, code: string) => Object.assign(new Error(message), { code });
+
+  function useClient(respond: (s: SeenStatement) => unknown = () => undefined): void {
+    const client = {
+      connection: { stream: { on() {}, removeListener() {}, destroy() {} } },
+      async query(config: unknown) {
+        const s: SeenStatement =
+          typeof config === "string"
+            ? { text: config, values: undefined, queryMode: undefined }
+            : {
+                text: (config as { text: string }).text,
+                values: (config as { values?: unknown[] }).values,
+                queryMode: (config as { queryMode?: string }).queryMode,
+              };
+        seen.push(s);
+        const answer = respond(s);
+        if (answer !== undefined) return answer;
+        if (s.text.startsWith("SELECT pg_backend_pid")) return { rows: [{ pid: 4242 }], fields: [], rowCount: 1 };
+        if (s.text.startsWith("DECLARE")) return Promise.reject(pgError("syntax error at or near", "42601"));
+        if (s.text.startsWith("FETCH")) {
+          return { rows: [{ n: 1 }], fields: [{ name: "n", dataTypeID: 23 }], command: "FETCH", rowCount: 1 };
+        }
+        if (
+          s.text.startsWith("SAVEPOINT") ||
+          s.text.startsWith("RELEASE") ||
+          s.text.startsWith("CLOSE") ||
+          s.text.startsWith("ROLLBACK TO") ||
+          s.text === "BEGIN" ||
+          s.text === "COMMIT" ||
+          s.text === "ROLLBACK" ||
+          s.text === "DISCARD ALL"
+        ) {
+          return { rows: [], fields: [], command: s.text.split(" ")[0], rowCount: 0 };
+        }
+        return { rows: [], fields: [], command: "", rowCount: 0 };
+      },
+      release() {},
+      on() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+    };
+    pg.Pool.prototype.connect = (() => Promise.resolve(client)) as unknown as typeof pg.Pool.prototype.connect;
+    pg.Pool.prototype.query = (() =>
+      Promise.resolve({ rows: [], fields: [], rowCount: 0 })) as unknown as typeof pg.Pool.prototype.query;
+  }
+  const texts = () => seen.map((s) => s.text);
+
+  beforeEach(async () => {
+    for (const k of ENV_KEYS) savedEnv.set(k, process.env[k]);
+    process.env.DATABASE_URL = "postgres://stub-host/stubdb";
+    process.env.POSTGRES_MAX_ROWS = "10";
+    process.env.POSTGRES_STATEMENT_TIMEOUT_MS = "30000";
+    process.env.ALLOW_WRITES = "1";
+    seen = [];
+    await shutdown();
+  });
+  afterEach(async () => {
+    pg.Pool.prototype.connect = originalPoolConnect;
+    pg.Pool.prototype.query = originalPoolQuery;
+    await shutdown();
+    for (const k of ENV_KEYS) {
+      const v = savedEnv.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it("refuses when ALLOW_WRITES is off, exactly like the pg_query write path, before taking a connection", async () => {
+    delete process.env.ALLOW_WRITES;
+    useClient();
+    const res = await runBatch("SELECT 1; SELECT 2", "commit");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /^Write blocked: ALLOW_WRITES is not set/);
+    assert.equal(seen.length, 0);
+  });
+
+  it("refuses an empty script", async () => {
+    useClient();
+    const res = await runBatch("  -- just a comment\n ; ", "commit");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /No SQL statements found/);
+    assert.equal(seen.length, 0);
+  });
+
+  it("commit mode opens ONE transaction, runs each statement, and COMMITs", async () => {
+    useClient((s) =>
+      s.text === "SELECT 1"
+        ? { rows: [{ a: 1 }], fields: [{ name: "a", dataTypeID: 23 }], command: "SELECT", rowCount: 1 }
+        : undefined,
+    );
+    const res = await runBatch("SELECT 1; SELECT 2;", "commit");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.rolled_back, false);
+    const t = texts();
+    assert.ok(t.includes("BEGIN"));
+    assert.ok(t.includes("COMMIT"));
+    assert.ok(!t.includes("ROLLBACK"));
+    assert.ok(t.indexOf("BEGIN") < t.indexOf("COMMIT"));
+    assert.ok(t.filter((x) => x === "BEGIN").length === 1, "one transaction");
+  });
+
+  it("rollback mode ends in ROLLBACK, never COMMIT", async () => {
+    useClient();
+    const res = await runBatch("SELECT 1; SELECT 2", "rollback");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.rolled_back, true);
+    assert.match(res.data?.note ?? "", /rolled back; nothing was committed/);
+    const t = texts();
+    assert.ok(t.includes("ROLLBACK"));
+    assert.ok(!t.includes("COMMIT"));
+  });
+
+  it("refuses a script that ends the batch's own transaction in commit mode", async () => {
+    useClient();
+    for (const bad of ["SELECT 1; COMMIT; SELECT 2", "ROLLBACK; SELECT 1", "END", "ABORT"]) {
+      const res = await runBatch(bad, "commit");
+      assert.equal(res.ok, false, bad);
+      assert.match(res.error ?? "", /owns the transaction/, bad);
+    }
+    assert.equal(seen.length, 0, "none of those reached the server");
+  });
+
+  it("allows ROLLBACK TO SAVEPOINT inside a transaction-owning mode", async () => {
+    useClient();
+    const res = await runBatch("SAVEPOINT s1; ROLLBACK TO SAVEPOINT s1; SELECT 1", "commit");
+    assert.equal(res.ok, true, res.error);
+    assert.ok(texts().includes("SAVEPOINT s1"));
+  });
+
+  it("allows the accepted ROLLBACK TO SAVEPOINT spellings and a leading comment in both transaction modes", async () => {
+    // Measured on PG 19: the leading block comment is accepted, as are the
+    // WORK / TRANSACTION spellings; `ROLLBACK AND CHAIN TO s1` is a syntax
+    // error and stays refused (next test).
+    for (const mode of ["commit", "rollback"] as const) {
+      for (const rollback of [
+        "/* c */ ROLLBACK TO SAVEPOINT s1",
+        "ROLLBACK TRANSACTION TO s1",
+        "ROLLBACK WORK TO s1",
+      ]) {
+        useClient();
+        const res = await runBatch(`SAVEPOINT s1; ${rollback}; SELECT 1`, mode);
+        assert.equal(res.ok, true, `${mode}: ${rollback}: ${res.error}`);
+        assert.ok(texts().includes(rollback), `${mode}: ${JSON.stringify(texts())}`);
+      }
+    }
+  });
+
+  it("refuses ROLLBACK AND CHAIN TO s1, which postgres parses as a syntax error", async () => {
+    for (const mode of ["commit", "rollback"] as const) {
+      useClient();
+      const res = await runBatch("SAVEPOINT s1; ROLLBACK AND CHAIN TO s1", mode);
+      assert.equal(res.ok, false, `${mode}: AND CHAIN must be refused`);
+      assert.match(res.error ?? "", /owns the transaction/, mode);
+    }
+    assert.equal(seen.length, 0, "none of those reached the server");
+  });
+
+  it("refuses a script that ends the batch's own transaction in rollback mode too", async () => {
+    useClient();
+    for (const bad of ["SELECT 1; COMMIT; SELECT 2", "ROLLBACK; SELECT 1", "END", "ABORT"]) {
+      const res = await runBatch(bad, "rollback");
+      assert.equal(res.ok, false, bad);
+      assert.match(res.error ?? "", /owns the transaction/, bad);
+    }
+    assert.equal(seen.length, 0, "none of those reached the server");
+  });
+
+  it("autocommit mode allows COMMIT in a script (each statement is its own)", async () => {
+    useClient();
+    const res = await runBatch("SELECT 1; COMMIT", "autocommit");
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(
+      res.data?.statements.map((s) => s.index),
+      [0, 1],
+    );
+  });
+
+  it("refuses BEGIN / START TRANSACTION in every mode before sending anything", async () => {
+    // Measured on PG 19: in autocommit, `BEGIN; CREATE TABLE t ...; INSERT ...`
+    // reported ok:true with every statement `committed: true` while the table
+    // did not exist afterwards (the connection reset rolled the open
+    // transaction back). The whole script is refused up front.
+    for (const mode of ["autocommit", "commit", "rollback"] as const) {
+      for (const stmt of ["BEGIN", "BEGIN; SELECT 1", "START TRANSACTION", "/* c */ BEGIN WORK"]) {
+        useClient();
+        const res = await runBatch(stmt, mode);
+        assert.equal(res.ok, false, `${mode}: ${stmt} must be refused`);
+        assert.match(res.error ?? "", /owns the transaction|does not own/, `${mode}: ${stmt}`);
+      }
+    }
+    assert.equal(seen.length, 0, "none of those reached the server");
+  });
+
+  it("does not refuse a statement that merely starts with the word BEGIN's letters or a BEGIN inside a function body", async () => {
+    useClient();
+    // A dollar-quoted function body containing BEGIN/END is not transaction
+    // control, and an identifier like `beginning` is not the keyword.
+    const res = await runBatch(
+      "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $body$ BEGIN RETURN 1; END; $body$; SELECT beginning FROM t",
+      "commit",
+    );
+    assert.equal(res.ok, true, res.error);
+  });
+
+  it("rollback mode refuses a blocked function before sending anything", async () => {
+    useClient();
+    const res = await runBatch("SELECT 1; SELECT dblink_exec('a', 'b')", "rollback");
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /Blocked in rollback mode: `dblink_exec`/);
+    assert.equal(seen.length, 0);
+  });
+
+  it("commit mode reports which statement failed with the postgres error and rolls back", async () => {
+    useClient((s) => {
+      if (s.text === "SELECT 1 / 0") return Promise.reject(pgError("division by zero", "22012"));
+      return undefined;
+    });
+    const res = await runBatch("SELECT 1; SELECT 1 / 0; SELECT 3", "commit");
+    assert.equal(res.ok, true, res.error);
+    const data = res.data!;
+    assert.equal(data.failed?.index, 1);
+    assert.equal(data.failed?.sql, "SELECT 1 / 0");
+    assert.match(data.failed?.error ?? "", /division by zero \(code: 22012\)/);
+    assert.deepEqual(
+      data.statements.map((s) => s.index),
+      [0],
+      "statements after the failure did not run",
+    );
+    const t = texts();
+    assert.ok(t.includes("ROLLBACK"));
+    assert.ok(!t.includes("COMMIT"));
+  });
+
+  it("rollback mode reports a mid-script failure with the rollback note and keeps earlier statements", async () => {
+    useClient((s) => {
+      if (s.text === "SELECT 1 / 0") return Promise.reject(pgError("division by zero", "22012"));
+      if (s.text === "SELECT 1")
+        return { rows: [{ a: 1 }], fields: [{ name: "a", dataTypeID: 23 }], command: "SELECT", rowCount: 1 };
+      return undefined;
+    });
+    const res = await runBatch("SELECT 1; SELECT 1 / 0; SELECT 3", "rollback");
+    assert.equal(res.ok, true, res.error);
+    const data = res.data!;
+    assert.equal(data.failed?.index, 1);
+    assert.equal(data.failed?.sql, "SELECT 1 / 0");
+    assert.match(data.failed?.error ?? "", /division by zero/);
+    assert.equal(data.rolled_back, true);
+    assert.match(data.note, /^rollback:/);
+    assert.match(data.note, /rolled back; nothing was committed/);
+    assert.doesNotMatch(data.note, /statement 1 failed/, "not the commit-failure note");
+    assert.deepEqual(
+      data.statements.map((s) => s.index),
+      [0],
+      "the statement before the failure is kept, the one after did not run",
+    );
+    assert.deepEqual(data.statements[0]?.rows, [{ a: 1 }]);
+    const t = texts();
+    assert.ok(t.includes("ROLLBACK"));
+    assert.ok(!t.includes("COMMIT"));
+    assert.ok(!t.includes("SELECT 3"), JSON.stringify(t));
+  });
+
+  it("writes ONE user audit line for a whole batch script with paramCount 0", async () => {
+    const { initAudit, resetAuditForTests, setAuditSinkForTests } = await import("./audit.js");
+    const originalAudit = process.env.POSTGRES_AUDIT_LOG;
+    delete process.env.POSTGRES_AUDIT_LOG_FILE;
+    process.env.POSTGRES_AUDIT_LOG = "1";
+    resetAuditForTests();
+    initAudit();
+    const lines: string[] = [];
+    setAuditSinkForTests((line) => lines.push(line));
+    try {
+      useClient();
+      const script = "SELECT 1; SELECT 2; SELECT 3";
+      const res = await runBatch(script, "commit");
+      assert.equal(res.ok, true, res.error);
+      const entries = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.source === "user");
+      assert.equal(entries.length, 1, JSON.stringify(lines));
+      assert.equal(entries[0]!.sql, script, "the whole script is one line, not one per statement");
+      assert.equal(entries[0]!.params, 0);
+      assert.equal(entries[0]!.ok, true);
+      assert.equal(entries[0]!.rows, 3, "rowCountOf reports the statements that completed");
+    } finally {
+      resetAuditForTests();
+      if (originalAudit === undefined) delete process.env.POSTGRES_AUDIT_LOG;
+      else process.env.POSTGRES_AUDIT_LOG = originalAudit;
+    }
+  });
+
+  it("writes no audit line for a refused batch (empty script or writes disabled)", async () => {
+    const { initAudit, resetAuditForTests, setAuditSinkForTests } = await import("./audit.js");
+    const originalAudit = process.env.POSTGRES_AUDIT_LOG;
+    delete process.env.POSTGRES_AUDIT_LOG_FILE;
+    process.env.POSTGRES_AUDIT_LOG = "1";
+    resetAuditForTests();
+    initAudit();
+    const lines: string[] = [];
+    setAuditSinkForTests((line) => lines.push(line));
+    try {
+      useClient();
+      const empty = await runBatch("  -- only a comment\n ; ", "commit");
+      assert.equal(empty.ok, false);
+      assert.equal(lines.length, 0, `empty script: ${JSON.stringify(lines)}`);
+
+      delete process.env.ALLOW_WRITES;
+      const blocked = await runBatch("SELECT 1", "commit");
+      assert.equal(blocked.ok, false);
+      assert.match(blocked.error ?? "", /ALLOW_WRITES/);
+      assert.equal(lines.length, 0, `writes off: ${JSON.stringify(lines)}`);
+    } finally {
+      resetAuditForTests();
+      if (originalAudit === undefined) delete process.env.POSTGRES_AUDIT_LOG;
+      else process.env.POSTGRES_AUDIT_LOG = originalAudit;
+    }
+  });
+
+  it("autocommit mode runs statements with no transaction control and reports committed indices", async () => {
+    useClient((s) => (s.text === "VACUUM t" ? { rows: [], fields: [], command: "VACUUM", rowCount: 0 } : undefined));
+    const res = await runBatch("VACUUM t; CREATE INDEX CONCURRENTLY i ON t (a)", "autocommit");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.rolled_back, false);
+    const t = texts();
+    assert.ok(!t.includes("BEGIN"), "autocommit must not open a transaction");
+    assert.ok(t.includes("VACUUM t"));
+    assert.ok(t.includes("CREATE INDEX CONCURRENTLY i ON t (a)"));
+    // Both ran on the extended protocol, one statement per round trip.
+    for (const s of seen.filter((x) => x.text === "VACUUM t" || x.text.startsWith("CREATE INDEX"))) {
+      assert.equal(s.queryMode, "extended", JSON.stringify(s));
+    }
+    assert.deepEqual(
+      res.data?.statements.map((s) => s.index),
+      [0, 1],
+    );
+    assert.deepEqual(res.data?.committed, [0, 1]);
+    assert.equal(res.data?.statements[0]?.committed, true);
+  });
+
+  it("autocommit stops on the first error and reports which committed", async () => {
+    useClient((s) => (s.text === "SELECT 1 / 0" ? Promise.reject(pgError("division by zero", "22012")) : undefined));
+    const res = await runBatch("CREATE TABLE t (a int); SELECT 1 / 0; SELECT 3", "autocommit");
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.data?.failed?.index, 1);
+    assert.deepEqual(res.data?.committed, [0]);
+    assert.deepEqual(
+      res.data?.statements.map((s) => s.index),
+      [0],
+    );
+    assert.ok(!texts().includes("SELECT 3"), "a statement after the failure must not run");
+  });
+
+  it("applies timeout_ms with SET LOCAL in a transaction mode and restores a session SET in autocommit", async () => {
+    useClient();
+    const inTx = await runBatch("SELECT 1", "commit", { timeout_ms: 250 });
+    assert.equal(inTx.ok, true, inTx.error);
+    const t = texts();
+    assert.ok(t.includes("SET LOCAL statement_timeout = 250"));
+    assert.ok(t.indexOf("BEGIN") < t.indexOf("SET LOCAL statement_timeout = 250"));
+
+    seen = [];
+    const auto = await runBatch("SELECT 1", "autocommit", { timeout_ms: 250 });
+    assert.equal(auto.ok, true, auto.error);
+    const t2 = texts();
+    assert.ok(t2.includes("SET statement_timeout = 250"), JSON.stringify(t2));
+    assert.ok(t2.includes("SET statement_timeout = 30000"), "restored after the script");
+  });
+
+  it("clamps max_rows above the env cap and reports limits", async () => {
+    process.env.POSTGRES_MAX_ROWS = "3";
+    useClient((s) => {
+      if (s.text.startsWith("DECLARE")) return { rows: [], fields: [], command: "DECLARE", rowCount: 0 };
+      return s.text.startsWith("FETCH")
+        ? { rows: [{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }], fields: [], command: "FETCH", rowCount: 4 }
+        : undefined;
+    });
+    const res = await runBatch("SELECT generate_series(1, 100)", "commit", { max_rows: 500 });
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(res.data?.limits, { max_rows: 3, requested_max_rows: 500 });
+    assert.ok(texts().includes("FETCH 4 FROM __pgmcp_cur"));
+    assert.equal(res.data?.statements[0]?.rows.length, 3);
+    assert.equal(res.data?.statements[0]?.truncated, true);
   });
 });

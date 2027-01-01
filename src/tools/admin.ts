@@ -12,7 +12,7 @@ import {
   withSharedClient,
 } from "../api.js";
 import { auditQuery } from "../audit.js";
-import { rowsOutput, warningsField } from "./output.js";
+import { capRows, rowsOutput, truncatedField, warningsField } from "./output.js";
 import { identSchema } from "./params.js";
 
 /**
@@ -250,7 +250,9 @@ export const adminTools = [
       "`blocking_query`, which are populated either way. Note also that pg_cancel_backend / " +
       "pg_terminate_backend signal by PID across the whole cluster, so even a genuinely " +
       "cross-database blocker is actionable via `pg_kill`. " +
-      "Use the blocked/blocking query text to disambiguate which table is actually contested.",
+      "Use the blocked/blocking query text to disambiguate which table is actually contested. " +
+      "Results are capped at `limit` (default 50); when the cap cut rows, `truncated: true` is set -- " +
+      "raise `limit` to see the rest. Returns `{rows, truncated?}` (`truncated` only when the cap cut rows).",
     annotations: {
       title: "Inspect blocking locks",
       readOnlyHint: true,
@@ -295,7 +297,7 @@ export const adminTools = [
           ),
         lock_type: z.string().describe("pg_locks.locktype: relation, transactionid, virtualxid, tuple, ..."),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod default re-applied for direct (non-MCP) callers, which bypass the
       // schema -- matches the precedent in pg_explain / pg_table_bloat.
@@ -303,7 +305,7 @@ export const adminTools = [
       // The user / query / state columns are `string | null`: see the note on
       // outputSchema above for why this query, unlike pg_health, can surface a
       // pg_stat_activity row whose restricted columns postgres withheld.
-      return runInternal<{
+      const res = await runInternal<{
         blocked_pid: number;
         blocked_user: string | null;
         blocked_query: string | null;
@@ -397,8 +399,18 @@ export const adminTools = [
          WHERE NOT bl.granted
          ORDER BY blocked.query_start NULLS LAST
          LIMIT $1`,
-        [limit],
+        // limit + 1 so truncation is MEASURED, not guessed from the row count.
+        [limit + 1],
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 
@@ -409,7 +421,8 @@ export const adminTools = [
       "attributes and DIRECT role memberships (`member_of`: the roles granted straight to it, " +
       "not memberships reached through those roles). Use this to answer 'who has access to " +
       "this database?' without needing to read `pg_authid` directly. " +
-      "Results are capped at `limit` (default 200, max 1000), ordered by role name.",
+      "Results are capped at `limit` (default 200, max 1000), ordered by role name; when the cap " +
+      "cut rows, `truncated: true` is set -- raise `limit` to see the rest. Returns `{rows, truncated?}` (`truncated` only when the cap cut rows).",
     annotations: {
       title: "List roles",
       readOnlyHint: true,
@@ -436,7 +449,7 @@ export const adminTools = [
         // COALESCEd to an empty array in SQL, so never null.
         member_of: z.array(z.string()).describe("Roles this one is a direct member of; empty when none."),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct callers -- see pg_inspect_locks above.
       const { includeSystem = false, limit = 200 } = input as { includeSystem?: boolean; limit?: number };
@@ -444,7 +457,7 @@ export const adminTools = [
       // prefix match - LIKE requires escaping _ and the escape clause itself
       // needs careful backslash handling through JS -> SQL.
       const filter = includeSystem ? "" : "WHERE NOT starts_with(r.rolname, 'pg_')";
-      return runInternal<{
+      const res = await runInternal<{
         name: string;
         can_login: boolean;
         superuser: boolean;
@@ -481,8 +494,18 @@ export const adminTools = [
          ${filter}
          ORDER BY r.rolname
          LIMIT $1`,
-        [limit],
+        // limit + 1 so truncation is MEASURED, not guessed from the row count.
+        [limit + 1],
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 
@@ -498,7 +521,8 @@ export const adminTools = [
       "unrelated third-party roles. For a complete picture, run as a superuser -- membership of " +
       "`pg_read_all_data` does NOT widen this view. " +
       "Results are capped at `limit` (default 200, max 1000), ordered by table, grantee, then " +
-      "privilege.",
+      "privilege; when the cap cut rows, `truncated: true` is set -- raise `limit` to see the " +
+      "rest. Returns `{rows, truncated?}` (`truncated` only when the cap cut rows).",
     annotations: {
       title: "Show table privileges",
       readOnlyHint: true,
@@ -524,7 +548,7 @@ export const adminTools = [
         privilege_type: z.string().describe("SELECT | INSERT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER."),
         is_grantable: z.boolean().describe("True when the grantee may pass this privilege on (WITH GRANT OPTION)."),
       }),
-    ),
+    ).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Zod defaults re-applied for direct callers -- see pg_inspect_locks above.
       const { schema = "public", table, limit = 200 } = input as { schema?: string; table?: string; limit?: number };
@@ -534,9 +558,10 @@ export const adminTools = [
       // numbering always matches what is actually pushed below.
       const params: unknown[] = [schema];
       if (table) params.push(table);
-      params.push(limit);
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      params.push(limit + 1);
       const limitPlaceholder = `$${params.length}`;
-      return runInternal<{
+      const res = await runInternal<{
         table: string;
         grantee: string;
         privilege_type: string;
@@ -554,6 +579,15 @@ export const adminTools = [
          LIMIT ${limitPlaceholder}`,
         params,
       );
+      if (!res.ok) return res;
+      const capped = capRows(res.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 
@@ -717,7 +751,9 @@ export const adminTools = [
       "and `wal_receiver: null` on a standalone (non-replicated) database rather than erroring. " +
       "`wal_receiver` is also null on a replica whose receiver is not running (e.g. one restoring " +
       "from a WAL archive only, or between reconnect attempts). " +
-      "The `slots` and `replicas` lists are each capped at `limit` (default 200, max 1000).",
+      "The `slots` and `replicas` lists are each capped at `limit` (default 200, max 1000); " +
+      "when the cap cut rows from either list, `truncated: true` is set -- raise `limit` to see " +
+      "the rest.",
     annotations: {
       title: "Replication status",
       readOnlyHint: true,
@@ -817,6 +853,7 @@ export const adminTools = [
           "This server's WAL receiver (pg_stat_wal_receiver). Null on a primary or standalone server, on a replica " +
             "whose receiver is not running, and when the fetch failed -- check `_warnings`.",
         ),
+      truncated: truncatedField("`slots` and/or `replicas`"),
       _warnings: warningsField,
     }),
     handler: async (input?: unknown) => {
@@ -845,7 +882,8 @@ export const adminTools = [
              FROM pg_catalog.pg_replication_slots
              ORDER BY slot_name
              LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
           run<{
             application_name: string;
@@ -870,7 +908,8 @@ export const adminTools = [
              FROM pg_catalog.pg_stat_replication
              ORDER BY application_name
              LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
           run<{ is_in_recovery: boolean; wal_position: string | null }>(
             `SELECT
@@ -932,9 +971,14 @@ export const adminTools = [
         if (!slotsRes.ok) warnings.push(`slots fetch failed: ${slotsRes.error}`);
         if (!replicasRes.ok) warnings.push(`replicas fetch failed: ${replicasRes.error}`);
         if (!walRes.ok) warnings.push(`wal_position fetch failed: ${walRes.error}`);
+        // Both lists were fetched with limit + 1 rows; a longer answer means
+        // the cap bit. One flag covers the response -- either list cut sets it.
+        const slotsCapped = capRows(slotsRes.ok ? (slotsRes.data ?? []) : [], limit);
+        const replicasCapped = capRows(replicasRes.ok ? (replicasRes.data ?? []) : [], limit);
+        const truncated = slotsCapped.truncated || replicasCapped.truncated;
         // A NULL state is postgres redacting the row, not a replica without a
         // state: say so, or the nulls read as "nothing to report".
-        const replicas = replicasRes.ok ? (replicasRes.data ?? []) : [];
+        const replicas = replicasCapped.rows;
         const redacted = replicas.filter((r) => r.state === null).length;
         if (redacted > 0) {
           warnings.push(
@@ -954,9 +998,10 @@ export const adminTools = [
           data: {
             is_replica: walRes.ok ? (walRes.data?.[0]?.is_in_recovery ?? false) : null,
             wal_position: walRes.ok ? (walRes.data?.[0]?.wal_position ?? null) : null,
-            slots: slotsRes.ok ? (slotsRes.data ?? []) : [],
+            slots: slotsCapped.rows,
             replicas,
             wal_receiver: walReceiver,
+            ...(truncated ? { truncated: true } : {}),
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };
@@ -1009,6 +1054,10 @@ export const adminTools = [
       "Foreign tables are excluded -- PostgreSQL forbids declaring PKs on foreign tables.\n" +
       "- public_tables_without_rls: tables in `public` (or any schema in `rlsSchemas`) with " +
       "row-level security disabled. Useful as a security baseline check.\n" +
+      "Every capped list (`sequence_exhaustion`, `wraparound_risk.databases`, " +
+      "`wraparound_risk.tables`, `tables_without_primary_key`, `public_tables_without_rls`) is " +
+      "capped at `limit` (default 50); when the cap cut rows from any of them, `truncated: true` " +
+      "is set -- raise `limit` to see the rest.\n" +
       "Any category whose query fails (permission-gated catalogs on managed providers) appends to " +
       "`_warnings` and returns empty; the other categories still return.\n" +
       "Use this as the 'what should I be looking at?' starting point, then drill into " +
@@ -1069,6 +1118,7 @@ export const adminTools = [
             "Partitions are reported through their parent, never as their own rows.",
         ),
       public_tables_without_rls: z.array(z.object({ schema: z.string(), table: z.string() })),
+      truncated: truncatedField("any of the capped lists"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -1223,7 +1273,8 @@ export const adminTools = [
              SELECT 'skipped', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                     (SELECT count(*)::int FROM seq WHERE NOT readable)
              ORDER BY row_kind, pct_used DESC NULLS LAST`,
-            [seqExhaustionThreshold, limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [seqExhaustionThreshold, limit + 1],
           ),
           run<{ autovacuum_freeze_max_age: number; autovacuum_multixact_freeze_max_age: number }>(
             // Fetched as its own row rather than repeated on every finding:
@@ -1309,7 +1360,8 @@ export const adminTools = [
              WHERE r.xid_ratio >= $1 OR r.mxid_ratio >= $1
              ORDER BY GREATEST(r.xid_ratio, r.mxid_ratio) DESC
              LIMIT $2`,
-            [wraparoundThreshold, limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [wraparoundThreshold, limit + 1],
           ),
           run<WraparoundTableRow>(
             // Deliberately unfiltered by schema, unlike every other category
@@ -1413,7 +1465,8 @@ export const adminTools = [
                AND (r.xid_ratio >= $1 OR r.mxid_ratio >= $1)
              ORDER BY GREATEST(r.xid_ratio, r.mxid_ratio) DESC
              LIMIT $2`,
-            [wraparoundThreshold, limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [wraparoundThreshold, limit + 1],
           ),
           run<{ schema: string; table: string }>(
             // Includes partitioned parents (relkind='p') alongside plain heap
@@ -1449,7 +1502,8 @@ export const adminTools = [
                )
              ORDER BY n.nspname, c.relname
              LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
           run<{ schema: string; table: string }>(
             `SELECT
@@ -1462,7 +1516,8 @@ export const adminTools = [
                AND NOT c.relrowsecurity
              ORDER BY n.nspname, c.relname
              LIMIT $2`,
-            [rlsSchemas, limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [rlsSchemas, limit + 1],
           ),
         ]);
 
@@ -1488,11 +1543,25 @@ export const adminTools = [
         if (!wrapTblRes.ok) warnings.push(`wraparound_risk.tables fetch failed: ${wrapTblRes.error}`);
         if (!noPkRes.ok) warnings.push(`tables_without_primary_key fetch failed: ${noPkRes.error}`);
         if (!rlsRes.ok) warnings.push(`public_tables_without_rls fetch failed: ${rlsRes.error}`);
+        // Every capped sub-query was asked for limit + 1 rows; any list that
+        // came back longer had rows cut by the cap. One flag covers the
+        // response -- the description says so.
+        const seqCapped = capRows(seq.findings, limit);
+        const wrapDbCapped = capRows(wrapDbRes.ok ? (wrapDbRes.data ?? []) : [], limit);
+        const wrapTblCapped = capRows(wrapTblRes.ok ? (wrapTblRes.data ?? []) : [], limit);
+        const noPkCapped = capRows(noPkRes.ok ? (noPkRes.data ?? []) : [], limit);
+        const rlsCapped = capRows(rlsRes.ok ? (rlsRes.data ?? []) : [], limit);
+        const truncated =
+          seqCapped.truncated ||
+          wrapDbCapped.truncated ||
+          wrapTblCapped.truncated ||
+          noPkCapped.truncated ||
+          rlsCapped.truncated;
 
         return {
           ok: true,
           data: {
-            sequence_exhaustion: seq.findings,
+            sequence_exhaustion: seqCapped.rows,
             wraparound_risk: {
               // `?? null` rather than leaving it undefined: an absent key
               // serializes away entirely, so a caller reading an empty
@@ -1509,11 +1578,12 @@ export const adminTools = [
               autovacuum_multixact_freeze_max_age: wrapGucRes.ok
                 ? (wrapGucRes.data?.[0]?.autovacuum_multixact_freeze_max_age ?? null)
                 : null,
-              databases: wrapDbRes.ok ? wrapDbRes.data : [],
-              tables: wrapTblRes.ok ? wrapTblRes.data : [],
+              databases: wrapDbCapped.rows,
+              tables: wrapTblCapped.rows,
             },
-            tables_without_primary_key: noPkRes.ok ? noPkRes.data : [],
-            public_tables_without_rls: rlsRes.ok ? rlsRes.data : [],
+            tables_without_primary_key: noPkCapped.rows,
+            public_tables_without_rls: rlsCapped.rows,
+            ...(truncated ? { truncated: true } : {}),
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };
@@ -1543,7 +1613,9 @@ export const adminTools = [
       "- `exact`: uses pgstattuple() -- full table scan, exact counts, slow on large tables, " +
       "requires the pgstattuple extension. Always pass `schema` with method='exact' -- scanning " +
       "all user tables in one statement will hit statement_timeout on non-trivial databases.\n" +
-      "Install pgstattuple with `CREATE EXTENSION pgstattuple` (requires superuser).",
+      "Install pgstattuple with `CREATE EXTENSION pgstattuple` (requires superuser).\n" +
+      "Rows are capped at `limit` (default 50); when the cap cut rows, `truncated: true` is set -- " +
+      "raise `limit` to see the rest. Returns `{rows, truncated?}` (`truncated` only when the cap cut rows).",
     annotations: {
       title: "Estimate table bloat",
       readOnlyHint: true,
@@ -1573,7 +1645,7 @@ export const adminTools = [
     // One schema for all three methods on purpose: the estimate / approx / exact
     // queries are built to return the SAME row shape on the same server, so a
     // caller comparing two runs never watches a key appear and disappear.
-    outputSchema: rowsOutput(bloatRowOutput),
+    outputSchema: rowsOutput(bloatRowOutput).extend({ truncated: truncatedField("`rows`") }),
     handler: async (input: unknown) => {
       // Direct (non-MCP) callers bypass Zod, so its defaults never run for
       // them. Re-applied in the destructure -- matches the precedent in
@@ -1590,7 +1662,8 @@ export const adminTools = [
         method?: "estimate" | "approx" | "exact";
       };
       const schemaFilter = schema ? "AND schemaname = $3" : `AND ${userSchemaFilter("schemaname")}`;
-      const params: unknown[] = [minDeadRatio, limit];
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      const params: unknown[] = [minDeadRatio, limit + 1];
       if (schema) params.push(schema);
 
       // `stats_reset` on pg_stat_user_tables was added in PG19. Naming it on an
@@ -1654,7 +1727,7 @@ export const adminTools = [
         // pg_stat_user_tables includes partitioned parents (relkind='p'), and
         // both pgstattuple() and pgstattuple_approx() raise an error on them.
         // Materialized views ('m') are valid heap targets and included.
-        return runInternal<BloatRow>(
+        const bloatRes = await runInternal<BloatRow>(
           `SELECT
              s.schemaname AS schema,
              s.relname AS "table",
@@ -1676,9 +1749,18 @@ export const adminTools = [
            LIMIT $2`,
           params,
         );
+        if (!bloatRes.ok) return bloatRes;
+        const capped = capRows(bloatRes.data ?? [], limit);
+        return {
+          ok: true,
+          data: {
+            rows: capped.rows,
+            ...(capped.truncated ? { truncated: true } : {}),
+          },
+        };
       }
 
-      return runInternal<BloatRow>(
+      const estimateRes = await runInternal<BloatRow>(
         // dead_ratio = dead / (live + dead): bounded [0, 1]. A 100%-dead table
         // (live=0, dead>0) correctly reports 1.0 instead of 0. Tables with both
         // counters at 0 are filtered out -- nothing to report. The filter's own
@@ -1703,6 +1785,15 @@ export const adminTools = [
          LIMIT $2`,
         params,
       );
+      if (!estimateRes.ok) return estimateRes;
+      const capped = capRows(estimateRes.data ?? [], limit);
+      return {
+        ok: true,
+        data: {
+          rows: capped.rows,
+          ...(capped.truncated ? { truncated: true } : {}),
+        },
+      };
     },
   },
 ] as const;

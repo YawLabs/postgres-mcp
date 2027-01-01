@@ -129,6 +129,7 @@ interface HealthResponse {
     active_queries: Record<string, unknown>[] | undefined;
     database_stats: Record<string, unknown> | null | undefined;
     table_count: string | null | undefined;
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -229,7 +230,12 @@ describe("pg_health (stubbed connect, no live DB)", () => {
    *   which is not a failure and so does not hit the early return.
    * @param waitEvent the wait-event pair the stubbed active row reports.
    */
-  function installStub(failing: HealthQuery[] = [], emptyVersionRow = false, waitEvent = DEFAULT_WAIT_EVENT) {
+  function installStub(
+    failing: HealthQuery[] = [],
+    emptyVersionRow = false,
+    waitEvent = DEFAULT_WAIT_EVENT,
+    activeRowCount = 1,
+  ) {
     seen = [];
     emptyRows = [];
     stubPoolQuery(async () => ({ rows: [] }));
@@ -239,6 +245,14 @@ describe("pg_health (stubbed connect, no live DB)", () => {
       if (failing.includes(categorize(sql))) throw new Error("permission denied");
       if (emptyVersionRow && categorize(sql) === "version") return { rows: [] };
       if (emptyRows.includes(categorize(sql))) return { rows: [] };
+      if (categorize(sql) === "active") {
+        return {
+          rows: Array.from({ length: activeRowCount }, (_, i) => ({
+            ...(rowsFor(sql, waitEvent)[0] ?? {}),
+            pid: 4242 + i,
+          })),
+        };
+      }
       return { rows: rowsFor(sql, waitEvent) };
     });
     stubConnect(() => client);
@@ -582,12 +596,99 @@ describe("pg_health (stubbed connect, no live DB)", () => {
     // Direct (non-MCP) callers bypass Zod, so an un-defaulted activeQueryLimit
     // would bind undefined into `LIMIT $1` and error the sub-query out to an
     // empty active_queries list.
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "active")?.params, [10]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "active")?.params, [11]);
   });
 
   it("passes an explicit activeQueryLimit through to the active-queries query", async () => {
     installStub();
     await pgHealth.handler({ activeQueryLimit: 42 });
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "active")?.params, [42]);
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "active")?.params, [43]);
+  });
+
+  // Truncation boundary: the active-queries query fetches activeQueryLimit + 1
+  // rows and slices, so a result ending exactly on the cap is NOT truncated.
+  it("omits truncated when active_queries fits exactly on the cap", async () => {
+    installStub([], false, DEFAULT_WAIT_EVENT, 2);
+    const res = (await pgHealth.handler({ activeQueryLimit: 2 })) as HealthResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.active_queries?.length, 2);
+    const parsed = pgHealth.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to activeQueryLimit when the query returns limit + 1 rows", async () => {
+    installStub([], false, DEFAULT_WAIT_EVENT, 3);
+    const res = (await pgHealth.handler({ activeQueryLimit: 2 })) as HealthResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.active_queries?.length, 2, "the response must carry exactly `activeQueryLimit` rows");
+    assert.equal(res.data?.active_queries?.at(-1)?.pid, 4243);
+    const parsed = pgHealth.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("a failed active-queries fetch is not reported as truncated", async () => {
+    installStub(["active"]);
+    const res = (await pgHealth.handler({})) as HealthResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.deepEqual(res.data?.active_queries, []);
+  });
+
+  // Truncation is ORTHOGONAL to the partial-failure channel: a cut list must
+  // still be reported as cut while a sibling sub-query fails, and a sibling
+  // failure alone must never set the flag.
+  it("truncation and a database_stats failure report BOTH truncated and _warnings", async () => {
+    installStub(["dbStats"], false, DEFAULT_WAIT_EVENT, 3);
+    const res = (await pgHealth.handler({ activeQueryLimit: 2 })) as HealthResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true, "the cut active_queries list is still cut");
+    assert.equal(res.data?.active_queries?.length, 2);
+    assert.equal(res.data?.database_stats, null);
+    assert.match((res.data?._warnings ?? []).join("\n"), /database_stats fetch failed/);
+    const parsed = pgHealth.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    const d = parsed.data as { truncated?: boolean; _warnings?: string[] };
+    assert.equal(d.truncated, true);
+    assert.ok((d._warnings ?? []).length > 0);
+  });
+
+  for (const category of ["size", "conns", "dbStats", "tableCount"] as const) {
+    it(`a failed ${category} alone never sets truncated`, async () => {
+      // Exactly-on-cap rows: the query is complete, so a sibling failure must
+      // not leak into the truncation signal.
+      installStub([category], false, DEFAULT_WAIT_EVENT, 2);
+      const res = (await pgHealth.handler({ activeQueryLimit: 2 })) as HealthResponse;
+      assert.equal(res.ok, true);
+      assert.equal("truncated" in (res.data ?? {}), false);
+      assert.ok((res.data?._warnings ?? []).length === 1);
+    });
+  }
+
+  // ───────────────────────────────────────────────────────────────────────
+  // The rendered `truncated` description.
+  //
+  // truncatedField(what, knob) renders "Present and true only when the <knob>
+  // cap cut rows from <what> -- raise <knob> to see the rest." A tool that
+  // renders the SAME phrase twice (a duplicated template, or the knob pasted
+  // into the `what` slot) tells a caller to raise a knob twice and reads as a
+  // bug in the description rather than an instruction. pg_health caps on
+  // `activeQueryLimit`, not on a generic `limit`.
+  // ───────────────────────────────────────────────────────────────────────
+
+  it("the `truncated` description names activeQueryLimit, not the generic limit, and says 'to see the rest' once", () => {
+    const desc = pgHealth.outputSchema.shape.truncated.description ?? "";
+    assert.ok(desc.length > 0, "the field must carry a description");
+    assert.doesNotMatch(desc, /raise `limit` to see the rest/, "pg_health's knob is activeQueryLimit, not limit");
+    assert.match(desc, /raise `activeQueryLimit` to see the rest/);
+    const hits = desc.match(/to see the rest/g) ?? [];
+    assert.equal(hits.length, 1, `the phrase repeats ${hits.length}x: ${desc}`);
+    // And no doubled knob rendering (what+knob in one slot).
+    assert.equal(desc.match(/`activeQueryLimit`/g)?.length, 2, `knob should appear twice: ${desc}`);
   });
 });

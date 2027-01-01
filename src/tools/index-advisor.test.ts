@@ -591,6 +591,8 @@ describe("applySkipScanGate (PostgreSQL 18 skip scan)", () => {
     const { kept, pruned } = applySkipScanGate([unconstrainedLead, constrainedLead], 180_000);
     assert.equal(kept.length, 2);
     assert.equal(pruned.length, 0);
+    // The gate is exactly at 180_000: one version earlier still prunes.
+    assert.equal(applySkipScanGate([unconstrainedLead], 179_999).pruned.length, 1);
   });
 
   it("never prunes a single-column candidate, whose leading column is its only column", () => {
@@ -605,11 +607,6 @@ describe("applySkipScanGate (PostgreSQL 18 skip scan)", () => {
     // can never use.
     const { pruned } = applySkipScanGate([unconstrainedLead], 0);
     assert.equal(pruned.length, 1);
-  });
-
-  it("gates exactly at 180000, not one version early or late", () => {
-    assert.equal(applySkipScanGate([unconstrainedLead], 179_999).pruned.length, 1);
-    assert.equal(applySkipScanGate([unconstrainedLead], 180_000).pruned.length, 0);
   });
 });
 
@@ -2995,18 +2992,6 @@ describe("pg_index_advisor: standard_conforming_strings check before trusting th
     });
   });
 
-  it("leaves the connection healthy (no discard) after an scc refusal", async () => {
-    await withStubbedServer({ scc: "off" }, async (session) => {
-      const result = (await pgIndexAdvisor.handler({
-        statements: ["SELECT * FROM users WHERE status = 'a\\'b'"],
-      })) as { ok: boolean; error?: string };
-      assert.equal(result.ok, false);
-      assert.match(result.error ?? "", /standard_conforming_strings="off"/);
-      assert.deepEqual(session.releases, [undefined], "the checkout goes back healthy, not discarded");
-      assert.equal(session.inTransaction(), false, "the transaction was rolled back");
-    });
-  });
-
   it("refuses a backslash statement on a session with standard_conforming_strings=off", async () => {
     await withStubbedServer({ scc: "off" }, async (session) => {
       const result = (await pgIndexAdvisor.handler({
@@ -3019,6 +3004,8 @@ describe("pg_index_advisor: standard_conforming_strings check before trusting th
       // connection is not discarded.
       assert.equal(session.statements.filter((s) => s.sql === "ROLLBACK").length, 1);
       assert.equal(session.count("EXPLAIN"), 0, "no EXPLAIN may run on a session the scanner disagrees with");
+      assert.deepEqual(session.releases, [undefined], "the checkout goes back healthy, not discarded");
+      assert.equal(session.inTransaction(), false, "the transaction was rolled back");
     });
   });
 

@@ -643,6 +643,7 @@ interface AdvisorResponse {
     };
     tables_without_primary_key: Record<string, unknown>[];
     public_tables_without_rls: Record<string, unknown>[];
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -750,16 +751,8 @@ describe("pg_advisor wraparound_risk (stubbed connect, no live DB)", () => {
     // wraparoundThreshold would bind undefined into `>= $1` and error.
     for (const category of ["wrapTables", "wrapDatabases"] as const) {
       const q = seen.find((s) => categorize(s.sql) === category);
-      assert.deepEqual(q?.params, [0.5, 50], `${category} should bind the re-applied defaults`);
-    }
-  });
-
-  it("passes an explicit wraparoundThreshold through to both wraparound queries", async () => {
-    installStub(180_000);
-    await pgAdvisor.handler({ wraparoundThreshold: 0.9, limit: 5 });
-    for (const category of ["wrapTables", "wrapDatabases"] as const) {
-      const q = seen.find((s) => categorize(s.sql) === category);
-      assert.deepEqual(q?.params, [0.9, 5], `${category} should bind the caller's threshold`);
+      // limit + 1 so truncation is MEASURED, not guessed from the row count.
+      assert.deepEqual(q?.params, [0.5, 51], `${category} should bind the re-applied defaults`);
     }
   });
 
@@ -809,17 +802,6 @@ describe("pg_advisor wraparound_risk (stubbed connect, no live DB)", () => {
     // of "the divisor was never readable".
     assert.equal("autovacuum_multixact_freeze_max_age" in res.data.wraparound_risk, true);
     assert.equal(res.data.wraparound_risk.autovacuum_multixact_freeze_max_age, null);
-  });
-
-  it("resolves the per-table multixact override alongside the GUC", async () => {
-    installStub(180_000);
-    await pgAdvisor.handler({});
-    const sql = sqlFor("wrapTables");
-    // Same pg_options_to_table LATERAL pattern the xid path uses: a table with
-    // a LOWERED autovacuum_multixact_freeze_max_age is already being
-    // force-vacuumed while it still reads as safe against the cluster default.
-    assert.match(sql, /option_name = 'autovacuum_multixact_freeze_max_age'/);
-    assert.match(sql, /current_setting\('autovacuum_multixact_freeze_max_age'\)/);
   });
 
   it("takes the LOWER of the per-table override and the GUC for both divisors", async () => {
@@ -894,7 +876,7 @@ describe("pg_advisor wraparound_risk (stubbed connect, no live DB)", () => {
     await pgAdvisor.handler({ wraparoundThreshold: 0.8, limit: 25 });
     for (const category of ["wrapTables", "wrapDatabases"] as const) {
       const q = seen.find((s) => categorize(s.sql) === category);
-      assert.deepEqual(q?.params, [0.8, 25], `${category} should still bind exactly two params`);
+      assert.deepEqual(q?.params, [0.8, 26], `${category} should still bind exactly two params`);
       assert.doesNotMatch(q?.sql ?? "", /\$3/, `${category} should not add a multixact-only threshold`);
     }
   });
@@ -916,6 +898,127 @@ describe("pg_advisor wraparound_risk (stubbed connect, no live DB)", () => {
     assert.equal(table.mxid_age, 300_000_000);
     assert.equal(table.multixact_freeze_max_age, 400_000_000);
   });
+
+  // Truncation boundary: pg_advisor's capped sub-queries all fetch limit + 1
+  // rows, and one flag covers the response when ANY of them was cut.
+  function stubAdvisorRows(rowCount: number, only?: AdvisorCategory) {
+    stubPoolQuery(async (text) => (text.includes("server_version_num") ? { rows: [{ v: "180000" }] } : { rows: [] }));
+    const client = stubClient(async (sql: string, params: unknown[] = []) => {
+      seen.push({ sql, params });
+      const category = categorize(sql);
+      const base = rowsFor(sql);
+      if (base.length === 0) return { rows: base };
+      // Repeat the fixture to `rowCount` rows with distinct keys, so slicing
+      // is observable. wrapGuc is a single row and never capped. With `only`,
+      // the other capped lists keep their fixture size (1), so a single-list
+      // truncation is isolated.
+      const n = only === undefined || category === only ? rowCount : 1;
+      return { rows: Array.from({ length: n }, (_, i) => distinctAdvisorRow(category, base[0] ?? {}, i)) };
+    });
+    stubConnect(() => client);
+  }
+
+  function distinctAdvisorRow(
+    category: AdvisorCategory,
+    base: Record<string, unknown>,
+    i: number,
+  ): Record<string, unknown> {
+    switch (category) {
+      case "wrapTables":
+        return { ...base, table: `t_${i}` };
+      case "wrapDatabases":
+        return { ...base, database: `db_${i}` };
+      case "sequences":
+        return { ...base, sequence: `seq_${i}` };
+      case "noPk":
+      case "rls":
+        return { ...base, table: `t_${i}` };
+      default:
+        return base;
+    }
+  }
+
+  it("omits truncated when every capped list fits exactly on the cap", async () => {
+    stubAdvisorRows(2);
+    const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in res.data, false);
+    assert.equal(res.data.sequence_exhaustion.length, 2);
+    assert.equal(res.data.wraparound_risk.databases.length, 2);
+    assert.equal(res.data.wraparound_risk.tables.length, 2);
+  });
+
+  it("sets truncated: true and slices every list to limit when the query returns limit + 1 rows", async () => {
+    stubAdvisorRows(3);
+    const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true);
+    assert.equal(res.data.sequence_exhaustion.length, 2, "sequence_exhaustion must carry exactly `limit` rows");
+    assert.equal(res.data.wraparound_risk.databases.length, 2);
+    assert.equal(res.data.wraparound_risk.tables.length, 2);
+    assert.equal(res.data.tables_without_primary_key.length, 2);
+    assert.equal(res.data.public_tables_without_rls.length, 2);
+    // Zod STRIPS undeclared keys, so `.success` alone would pass even if the
+    // schema had lost `truncated` -- assert the PARSED value.
+    const parsed = pgAdvisor.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  // One-list-at-a-time: with only THAT list over the cap, the flag must still
+  // be set, and every other list must keep its full size -- so dropping any one
+  // clause of the OR in admin.ts's truncated computation fails here.
+  for (const [category, pick] of [
+    ["sequences", (r: AdvisorResponse["data"]) => r.sequence_exhaustion.length],
+    ["wrapDatabases", (r: AdvisorResponse["data"]) => r.wraparound_risk.databases.length],
+    ["wrapTables", (r: AdvisorResponse["data"]) => r.wraparound_risk.tables.length],
+    ["noPk", (r: AdvisorResponse["data"]) => r.tables_without_primary_key.length],
+    ["rls", (r: AdvisorResponse["data"]) => r.public_tables_without_rls.length],
+  ] as Array<[AdvisorCategory, (d: AdvisorResponse["data"]) => number]>) {
+    it(`sets truncated: true when ONLY the ${category} list is over the cap`, async () => {
+      stubAdvisorRows(3, category);
+      const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+      assert.equal(res.ok, true);
+      assert.equal(res.data.truncated, true, `cut list ${category} alone must set truncated`);
+      assert.equal(pick(res.data), 2, `${category} list must be sliced to limit`);
+      const parsed = pgAdvisor.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+    });
+  }
+
+  // A FAILED sub-query contributes an empty list, not a truncated one. Every
+  // other category is filled to exactly `limit` rows here, so the failed one is
+  // the only place a spurious `truncated` could come from.
+  for (const [category, failedWarning] of [
+    ["sequences", /sequence_exhaustion fetch failed/],
+    ["wrapDatabases", /wraparound_risk\.databases fetch failed/],
+    ["wrapTables", /wraparound_risk\.tables fetch failed/],
+    ["noPk", /tables_without_primary_key fetch failed/],
+    ["rls", /public_tables_without_rls fetch failed/],
+  ] as Array<[AdvisorCategory, RegExp]>) {
+    it(`a failed ${category} sub-query is NOT reported as truncated`, async () => {
+      stubPoolQuery(async (text) => (text.includes("server_version_num") ? { rows: [{ v: "180000" }] } : { rows: [] }));
+      const client = stubClient(async (sql: string, params: unknown[] = []) => {
+        seen.push({ sql, params });
+        const cat = categorize(sql);
+        if (cat === category) throw new Error("permission denied");
+        const base = rowsFor(sql);
+        if (base.length === 0) return { rows: base };
+        // Exactly `limit` rows in every surviving category: a complete list.
+        return { rows: Array.from({ length: 2 }, (_, i) => distinctAdvisorRow(cat, base[0] ?? {}, i)) };
+      });
+      stubConnect(() => client);
+
+      const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+      assert.equal(res.ok, true);
+      assert.equal("truncated" in res.data, false, `a failed ${category} fetch must not set truncated`);
+      assert.match((res.data._warnings ?? []).join("\n"), failedWarning);
+      const parsed = pgAdvisor.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+    });
+  }
 
   it("falls through to 'xid' when the multixact ratio is NULL", async () => {
     installStub(180_000);
@@ -1076,6 +1179,56 @@ describe("pg_advisor sequence_exhaustion (stubbed connect, no live DB)", () => {
     assert.doesNotMatch(sql, /\/ limit_value::numeric/);
     assert.equal(sql.match(/\/ NULLIF\(limit_value, 0\)::numeric/g)?.length, 2);
     assert.match(sql, /AND \(last_value::numeric \/ NULLIF\(limit_value, 0\)::numeric\) >= \$1/);
+  });
+
+  // The trailing `row_kind = 'skipped'` summary row rides in the SAME statement
+  // as the findings, so it arrives within the LIMIT limit + 1 window. It is
+  // window-dressing for truncation: only FINDING rows may count toward the cap,
+  // or a single skipped sequence would report a complete list as truncated.
+  const findingAt = (i: number) => ({ ...finding, sequence: `seq_${i}` });
+
+  it("skipped row + exactly `limit` findings is NOT truncated (the skipped row must not count)", async () => {
+    installStub([findingAt(0), findingAt(1), skippedRow(3)]);
+    const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.sequence_exhaustion.length, 2, "both findings survive");
+    assert.equal("truncated" in res.data, false, "a skipped row must not push the finding count past the cap");
+    // The skipped count STILL surfaces as a warning -- it is not truncation.
+    assert.match((res.data._warnings ?? []).join("\n"), /skipped 3 sequence\(s\)/);
+  });
+
+  it("skipped row + limit + 1 findings IS truncated, sliced to exactly `limit` findings", async () => {
+    installStub([findingAt(0), findingAt(1), findingAt(2), skippedRow(1)]);
+    const res = (await pgAdvisor.handler({ limit: 2 })) as AdvisorResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true);
+    assert.equal(res.data.sequence_exhaustion.length, 2, "the response must carry exactly `limit` findings");
+    assert.deepEqual(
+      res.data.sequence_exhaustion.map((r) => r.sequence),
+      ["seq_0", "seq_1"],
+    );
+    // The skipped row never leaks into the findings list, truncated or not.
+    for (const row of res.data.sequence_exhaustion) {
+      assert.equal("row_kind" in row, false);
+      assert.equal("skipped_unreadable" in row, false);
+    }
+    const parsed = pgAdvisor.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("binds seqExhaustionThreshold and limit + 1 into the sequence query", async () => {
+    // limit + 1 so truncation is MEASURED: without it the handler could never
+    // see the extra finding the boundary tests above rely on.
+    let params: unknown[] = [];
+    stubPoolQuery(async () => ({ rows: [{ v: "180000" }] }));
+    const client = stubClient(async (sql: string, p: unknown[] = []) => {
+      if (sql.includes("pg_sequences")) params = p;
+      return { rows: [] };
+    });
+    stubConnect(() => client);
+    await pgAdvisor.handler({ seqExhaustionThreshold: 0.75, limit: 4 });
+    assert.deepEqual(params, [0.75, 5]);
   });
 
   it("the declared outputSchema accepts both the new row shape and a sequence no column owns", () => {
@@ -1369,16 +1522,147 @@ describe("pg_list_roles member_of (stubbed pool, no live DB)", () => {
     });
     await pgListRoles.handler({});
     assert.match(seenSql, /ORDER BY r\.rolname\n\s+LIMIT \$1/);
-    assert.deepEqual(seenParams, [200]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(seenParams, [201]);
 
     await pgListRoles.handler({ limit: 7 });
-    assert.deepEqual(seenParams, [7]);
+    assert.deepEqual(seenParams, [8]);
   });
 
   it("caps limit at 1000 and rejects 0 in the inputSchema", () => {
     assert.equal(pgListRoles.inputSchema.safeParse({ limit: 1000 }).success, true);
     assert.equal(pgListRoles.inputSchema.safeParse({ limit: 1001 }).success, false);
     assert.equal(pgListRoles.inputSchema.safeParse({ limit: 0 }).success, false);
+  });
+
+  // Truncation boundary: truncation is MEASURED by fetching limit + 1 rows
+  // and slicing, so a result that ends exactly on the cap is NOT truncated.
+  function rows(n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+      name: `role_${i}`,
+      can_login: true,
+      superuser: false,
+      createdb: false,
+      createrole: false,
+      replication: false,
+      bypass_rls: false,
+      member_of: [],
+    }));
+  }
+
+  it("omits truncated when the result fits exactly on the cap", async () => {
+    stubPoolQuery(async () => ({ rows: rows(3) }));
+    const res = (await pgListRoles.handler({ limit: 3 })) as {
+      ok: boolean;
+      data?: { rows: unknown[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.rows.length, 3);
+    // The emitted shape must satisfy the declared outputSchema, `truncated`
+    // included -- the SDK rejects a response that fails it.
+    const parsed = pgListRoles.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to limit when the query returns limit + 1 rows", async () => {
+    stubPoolQuery(async () => ({ rows: rows(4) }));
+    const res = (await pgListRoles.handler({ limit: 3 })) as {
+      ok: boolean;
+      data?: { rows: { name: string }[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.rows.length, 3, "the response must carry exactly `limit` rows");
+    assert.equal(res.data?.rows.at(-1)?.name, "role_2");
+    const parsed = pgListRoles.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  // The early `if (!res.ok) return res` in each capped admin tool: a FAILED
+  // query must come back as `{ok: false, error}`, never as `{ok: true, rows:
+  // []}` (which reads as "the cluster has none") and never through `capRows`.
+  it("a failed query returns {ok:false, error} rather than an empty capsule", async () => {
+    stubPoolQuery(async () => {
+      throw new Error("permission denied for table pg_authid");
+    });
+    const res = (await pgListRoles.handler({})) as { ok: boolean; error?: string };
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /permission denied/);
+    assert.equal("data" in res, false, "a failed fetch must not carry a rows:[] payload");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// The early `if (!res.ok) return res` on the other three capped admin tools.
+//
+// Each of pg_inspect_locks / pg_table_privileges goes through runInternal
+// (POOL.query), pg_table_bloat through the same; the failure shape is the same,
+// and it must never be mistaken for a complete empty list.
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("capped admin tools: a failed query is an error, not an empty list", () => {
+  useStubbedPool();
+
+  for (const [name, input] of [
+    ["pg_inspect_locks", { limit: 5 }],
+    ["pg_table_privileges", { schema: "public" }],
+    ["pg_table_bloat", { method: "estimate", limit: 5 }],
+  ] as Array<[string, Record<string, unknown>]>) {
+    it(`${name}: returns {ok:false, error} and no data`, async () => {
+      const tool = adminTools.find((t) => t.name === name)!;
+      stubPoolQuery(async (text) => {
+        // pg_table_bloat probes the server version first; let that through so
+        // the FAILING query is the capped row query, not an early probe.
+        if (text.includes("server_version_num")) return { rows: [{ v: "190000" }] };
+        throw new Error("permission denied for table pg_class");
+      });
+      const res = (await tool.handler(input)) as { ok: boolean; error?: string };
+      assert.equal(res.ok, false, `${name} must fail rather than answer with an empty list`);
+      assert.match(res.error ?? "", /permission denied/);
+      assert.equal("data" in res, false, `${name} must not carry a rows:[] payload on failure`);
+      assert.equal("truncated" in res, false, "a failed fetch is never truncated");
+    });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// limit + 1 SQL binding for the two capped admin tools whose params are not
+// already pinned above (pg_inspect_locks, pg_table_bloat).
+// ─────────────────────────────────────────────────────────────────────────
+
+describe("capped admin tools: limit + 1 is bound into SQL", () => {
+  useStubbedPool();
+
+  it("pg_inspect_locks binds [limit + 1] and defaults to 51", async () => {
+    let params: unknown[] = [];
+    stubPoolQuery(async (_text, p) => {
+      params = p;
+      return { rows: [] };
+    });
+    const pgInspectLocks = adminTools.find((t) => t.name === "pg_inspect_locks")!;
+    await pgInspectLocks.handler({});
+    assert.deepEqual(params, [51], "default limit 50 asks for 51 rows");
+    await pgInspectLocks.handler({ limit: 2 });
+    assert.deepEqual(params, [3], "an explicit limit asks for one row past it");
+  });
+
+  it("pg_table_bloat binds [minDeadRatio, limit + 1] on both branches", async () => {
+    for (const method of ["estimate", "exact"] as const) {
+      let params: unknown[] = [];
+      stubPoolQuery(async (text, p) => {
+        if (text.includes("server_version_num")) return { rows: [{ v: "190000" }] };
+        if (text.includes("pg_catalog.pg_extension")) return { rows: [{ installed: true }] };
+        params = p;
+        return { rows: [] };
+      });
+      const pgTableBloat = adminTools.find((t) => t.name === "pg_table_bloat")!;
+      await pgTableBloat.handler({ method, limit: 3, minDeadRatio: 0.25 });
+      assert.deepEqual(params, [0.25, 4], `${method} must bind limit + 1 in $2`);
+    }
   });
 });
 
@@ -1405,18 +1689,58 @@ describe("pg_table_privileges limit (stubbed pool, no live DB)", () => {
   it("binds limit as $2 when no table is given", async () => {
     const { sql, params } = await capture({});
     assert.match(sql, /LIMIT \$2/);
-    assert.deepEqual(params, ["public", 200]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(params, ["public", 201]);
   });
 
   it("binds limit as $3 when table is given, after the table placeholder", async () => {
     const { sql, params } = await capture({ schema: "s", table: "t" });
     assert.match(sql, /AND table_name = \$2/);
     assert.match(sql, /LIMIT \$3/);
-    assert.deepEqual(params, ["s", "t", 200]);
+    assert.deepEqual(params, ["s", "t", 201]);
   });
 
   it("description says results are capped at limit", () => {
     assert.match(pgTablePrivileges.description, /capped at `limit` \(default 200, max 1000\)/);
+  });
+
+  function privRows(n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+      table: `t_${i}`,
+      grantee: "postgres",
+      privilege_type: "SELECT",
+      is_grantable: false,
+    }));
+  }
+
+  it("omits truncated when the result fits exactly on the cap", async () => {
+    stubPoolQuery(async () => ({ rows: privRows(2) }));
+    const res = (await pgTablePrivileges.handler({ limit: 2 })) as {
+      ok: boolean;
+      data?: { rows: unknown[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.rows.length, 2);
+    const parsed = pgTablePrivileges.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to limit when the query returns limit + 1 rows", async () => {
+    stubPoolQuery(async () => ({ rows: privRows(3) }));
+    const res = (await pgTablePrivileges.handler({ limit: 2 })) as {
+      ok: boolean;
+      data?: { rows: { table: string }[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.rows.length, 2, "the response must carry exactly `limit` rows");
+    assert.equal(res.data?.rows.at(-1)?.table, "t_1");
+    const parsed = pgTablePrivileges.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
   });
 });
 
@@ -1435,9 +1759,10 @@ describe("pg_replication_status limit (stubbed connect, no live DB)", () => {
     const slots = seen.find((q) => q.sql.includes("pg_replication_slots"))!;
     const replicas = seen.find((q) => q.sql.includes("pg_stat_replication"))!;
     assert.match(slots.sql, /ORDER BY slot_name\s+LIMIT \$1/);
-    assert.deepEqual(slots.params, [200]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(slots.params, [201]);
     assert.match(replicas.sql, /ORDER BY application_name\s+LIMIT \$1/);
-    assert.deepEqual(replicas.params, [200]);
+    assert.deepEqual(replicas.params, [201]);
   });
 
   it("passes an explicit limit to both queries", async () => {
@@ -1449,8 +1774,104 @@ describe("pg_replication_status limit (stubbed connect, no live DB)", () => {
     stubConnect(() => client);
     await pgReplicationStatus.handler({ limit: 3 });
     for (const table of ["pg_replication_slots", "pg_stat_replication"]) {
-      assert.deepEqual(seen.find((q) => q.sql.includes(table))?.params, [3], table);
+      assert.deepEqual(seen.find((q) => q.sql.includes(table))?.params, [4], table);
     }
+  });
+
+  const slotRow = (i: number) => ({
+    slot_name: `slot_${i}`,
+    slot_type: "physical",
+    active: false,
+    restart_lsn: "0/1",
+    confirmed_flush_lsn: null,
+    wal_status: "reserved",
+    database: null,
+    plugin: null,
+  });
+  const replicaRow = (i: number) => ({
+    application_name: `replica_${i}`,
+    client_addr: null,
+    state: "streaming",
+    sync_state: "async",
+    write_lag_seconds: 0,
+    flush_lag_seconds: 0,
+    replay_lag_seconds: 0,
+  });
+
+  function stubReplication(opts: { slots?: Record<string, unknown>[]; replicas?: Record<string, unknown>[] }) {
+    const client = stubClient(async (sql: string) => {
+      if (sql.includes("pg_replication_slots")) return { rows: opts.slots ?? [] };
+      if (sql.includes("pg_stat_replication")) return { rows: opts.replicas ?? [] };
+      if (sql.includes("pg_stat_wal_receiver")) return { rows: [] };
+      return { rows: [{ is_in_recovery: false, wal_position: "0/1" }] };
+    });
+    stubConnect(() => client);
+  }
+
+  type ReplicationRes = {
+    ok: boolean;
+    data?: { slots: unknown[]; replicas: unknown[]; truncated?: boolean };
+  };
+
+  it("omits truncated when both lists fit exactly on the cap", async () => {
+    stubReplication({ slots: [slotRow(0), slotRow(1)], replicas: [replicaRow(0), replicaRow(1)] });
+    const res = (await pgReplicationStatus.handler({ limit: 2 })) as ReplicationRes;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.slots.length, 2);
+    assert.equal(res.data?.replicas.length, 2);
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true when the slots list returns limit + 1 rows", async () => {
+    stubReplication({ slots: [slotRow(0), slotRow(1), slotRow(2)], replicas: [replicaRow(0)] });
+    const res = (await pgReplicationStatus.handler({ limit: 2 })) as ReplicationRes;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.slots.length, 2, "the response must carry exactly `limit` slots");
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("sets truncated: true when the replicas list returns limit + 1 rows", async () => {
+    stubReplication({ slots: [], replicas: [replicaRow(0), replicaRow(1), replicaRow(2)] });
+    const res = (await pgReplicationStatus.handler({ limit: 2 })) as ReplicationRes;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.replicas.length, 2, "the response must carry exactly `limit` replicas");
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  // Both capped lists go through `capRows(ok ? data : [])`, so a FAILED fetch
+  // yields an empty list and must not read as "the cap cut it".
+  it("a failed slots and replicas fetch degrades to [] plus warnings, with no truncated", async () => {
+    const client = stubClient(async (sql: string) => {
+      if (sql.includes("pg_replication_slots")) throw new Error("permission denied for view");
+      if (sql.includes("pg_stat_replication")) throw new Error("permission denied for view");
+      if (sql.includes("pg_stat_wal_receiver")) return { rows: [] };
+      return { rows: [{ is_in_recovery: false, wal_position: "0/1" }] };
+    });
+    stubConnect(() => client);
+    const res = (await pgReplicationStatus.handler({ limit: 2 })) as {
+      ok: boolean;
+      data?: { slots: unknown[]; replicas: unknown[]; truncated?: boolean; _warnings?: string[] };
+    };
+    assert.equal(res.ok, true, "a failed sub-query is a warning, not a tool failure");
+    assert.deepEqual(res.data?.slots, []);
+    assert.deepEqual(res.data?.replicas, []);
+    assert.equal("truncated" in (res.data ?? {}), false, "a failed fetch must not be reported as truncated");
+    const warnings = (res.data?._warnings ?? []).join("\n");
+    assert.match(warnings, /slots fetch failed: permission denied/);
+    assert.match(warnings, /replicas fetch failed: permission denied/);
+    const parsed = pgReplicationStatus.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
   });
 });
 
@@ -1469,6 +1890,52 @@ describe("pg_inspect_locks (blocked, blocking) pairs (stubbed pool, no live DB)"
     assert.match(seen, /JOIN LATERAL \(SELECT DISTINCT unnest\(pg_blocking_pids\(bl\.pid\)\)\) AS bpid\(pid\) ON TRUE/);
     assert.doesNotMatch(seen, /JOIN LATERAL unnest\(pg_blocking_pids/);
     assert.match(pgInspectLocks.description, /one row per \(blocked_pid, blocking_pid\) pair/);
+  });
+
+  function lockRows(n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+      blocked_pid: 1000 + i,
+      blocked_user: "app",
+      blocked_query: "SELECT 1",
+      blocked_duration_seconds: 1,
+      blocking_pid: 2000 + i,
+      blocking_user: "postgres",
+      blocking_query: "UPDATE t SET x = 1",
+      blocking_state: "idle in transaction",
+      blocking_duration_seconds: 2,
+      relation: "public.t",
+      lock_type: "relation",
+    }));
+  }
+
+  it("omits truncated when the result fits exactly on the cap", async () => {
+    stubPoolQuery(async () => ({ rows: lockRows(2) }));
+    const res = (await pgInspectLocks.handler({ limit: 2 })) as {
+      ok: boolean;
+      data?: { rows: unknown[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.rows.length, 2);
+    const parsed = pgInspectLocks.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to limit when the query returns limit + 1 rows", async () => {
+    stubPoolQuery(async () => ({ rows: lockRows(3) }));
+    const res = (await pgInspectLocks.handler({ limit: 2 })) as {
+      ok: boolean;
+      data?: { rows: { blocked_pid: number }[]; truncated?: boolean };
+    };
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.rows.length, 2, "the response must carry exactly `limit` rows");
+    assert.equal(res.data?.rows.at(-1)?.blocked_pid, 1001);
+    const parsed = pgInspectLocks.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
   });
 
   // Durations are round()ed rather than cast to numeric(10, 2): that cast
@@ -1589,24 +2056,26 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
   // case's.
   useStubbedPool();
 
+  type BloatResponse = { ok: boolean; data?: { rows: Record<string, unknown>[]; truncated?: boolean } };
+
   it("PG19: names stats_reset and returns it on the row", async () => {
     installStub(190_000);
-    const res = (await pgTableBloat.handler({})) as { ok: boolean; data?: Record<string, unknown>[] };
+    const res = (await pgTableBloat.handler({})) as BloatResponse;
     assert.equal(res.ok, true);
     assert.ok(sqlFor("estimate").includes("stats_reset::text AS stats_reset"), "PG19 should name stats_reset");
-    assert.equal(res.data?.[0]?.stats_reset, STUB_STATS_RESET);
+    assert.equal(res.data?.rows[0]?.stats_reset, STUB_STATS_RESET);
   });
 
   it("PG18: stats_reset is never named, and the key is absent (not null)", async () => {
     installStub(180_000);
-    const res = (await pgTableBloat.handler({})) as { ok: boolean; data?: Record<string, unknown>[] };
+    const res = (await pgTableBloat.handler({})) as BloatResponse;
     const sql = sqlFor("estimate");
     assert.ok(sql.length > 0, "the bloat query should still run on PG18");
     // Naming a column the server lacks is a 42703 that fails the whole tool,
     // so the gate has to keep the identifier out of the statement entirely --
     // not merely ignore the value that comes back.
     assert.equal(sql.includes("stats_reset"), false);
-    const rows = res.data ?? [];
+    const rows = res.data?.rows ?? [];
     assert.equal(rows.length, 1);
     // Absent, not null. On a PG18 server `stats_reset: null` would read as
     // "these counters have never been reset" -- a real and reassuring fact --
@@ -1618,12 +2087,12 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
 
   it("version probe failure falls through to the pre-PG19 shape", async () => {
     installStub(null);
-    const res = (await pgTableBloat.handler({})) as { ok: boolean; data?: Record<string, unknown>[] };
+    const res = (await pgTableBloat.handler({})) as BloatResponse;
     // The "assume oldest" 0 must degrade the answer, never break it: a failed
     // probe that guessed PG19 would lose the entire bloat report to a 42703.
     assert.equal(res.ok, true);
     assert.equal(sqlFor("estimate").includes("stats_reset"), false);
-    assert.equal(res.data?.length, 1);
+    assert.equal(res.data?.rows.length, 1);
   });
 
   it("both query shapes guard the filter's division with NULLIF", async () => {
@@ -1640,7 +2109,7 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
   it("the pgstattuple methods return the same row shape as estimate on the same server", async () => {
     for (const method of ["approx", "exact"] as const) {
       installStub(190_000);
-      const res = (await pgTableBloat.handler({ method })) as { ok: boolean; data?: Record<string, unknown>[] };
+      const res = (await pgTableBloat.handler({ method })) as BloatResponse;
       assert.equal(res.ok, true, `method=${method} should succeed`);
       // Alias-qualified because this query joins pg_stat_user_tables as `s`.
       // Getting the qualifier wrong is a 42P01/42703 rather than a silent
@@ -1651,7 +2120,7 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
         sqlFor("pgstattuple").includes("s.stats_reset::text AS stats_reset"),
         `method=${method} should name the aliased stats_reset`,
       );
-      assert.equal(res.data?.[0]?.stats_reset, STUB_STATS_RESET);
+      assert.equal(res.data?.rows[0]?.stats_reset, STUB_STATS_RESET);
     }
   });
 
@@ -1664,4 +2133,50 @@ describe("pg_table_bloat stats_reset gate (stubbed pool, no live DB)", () => {
     assert.match(pgTableBloat.description, /Free space inside a relation is NOT reported/);
     assert.match(pgTableBloat.description, /dead-tuple ratio/);
   });
+
+  // Truncation boundary: both branches bind limit + 1 and slice, so a result
+  // ending exactly on the cap is NOT truncated.
+  function manyBloatRows(sql: string, n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+      ...(bloatRowsFor(sql)[0] ?? {}),
+      table: `t_${i}`,
+    }));
+  }
+
+  function stubBloatCount(n: number) {
+    seen = [];
+    stubPoolQuery(async (text) => {
+      seen.push(text);
+      const category = categorizeBloat(text);
+      if (category === "version") return { rows: [{ v: "190000" }] };
+      if (category === "extension") return { rows: [{ installed: true }] };
+      return { rows: manyBloatRows(text, n) };
+    });
+  }
+
+  for (const method of ["estimate", "exact"] as const) {
+    it(`${method}: omits truncated when the result fits exactly on the cap`, async () => {
+      stubBloatCount(2);
+      const res = (await pgTableBloat.handler({ method, limit: 2 })) as BloatResponse;
+      assert.equal(res.ok, true);
+      assert.equal("truncated" in (res.data ?? {}), false);
+      assert.equal(res.data?.rows.length, 2);
+      const parsed = pgTableBloat.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+    });
+
+    it(`${method}: sets truncated: true and slices to limit when the query returns limit + 1 rows`, async () => {
+      stubBloatCount(3);
+      const res = (await pgTableBloat.handler({ method, limit: 2 })) as BloatResponse;
+      assert.equal(res.ok, true);
+      assert.equal(res.data?.truncated, true);
+      assert.equal(res.data?.rows.length, 2, "the response must carry exactly `limit` rows");
+      assert.equal(res.data?.rows.at(-1)?.table, "t_1");
+      const parsed = pgTableBloat.outputSchema.safeParse(res.data);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      // Declared, not merely tolerated: Zod strips an undeclared key.
+      assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+    });
+  }
 });

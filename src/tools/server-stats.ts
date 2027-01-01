@@ -9,7 +9,7 @@ import {
   userSchemaFilter,
   withSharedClient,
 } from "../api.js";
-import { warningsField } from "./output.js";
+import { capRows, truncatedField, warningsField } from "./output.js";
 
 /**
  * Cluster-wide cumulative statistics from PostgreSQL's newer stats views:
@@ -101,6 +101,8 @@ export const serverStatsTools = [
       "autovacuum score and its components (xid, mxid, vacuum, vacuum_insert, analyze), plus do_vacuum / " +
       "do_analyze / for_wraparound. Ordered by score DESC, limited by `autovacuumLimit`; system schemas are " +
       "excluded unless `includeSystem` is true.\n" +
+      "`autovacuum_scores` is capped at `autovacuumLimit` (default 25, max 200); when the cap cut " +
+      "rows, `truncated: true` is set -- raise `autovacuumLimit` to see the rest. " +
       "All bigint counters are decimal strings; times are milliseconds rounded to 2 decimals. A sub-query " +
       "that fails appends to `_warnings` and leaves its field null (checkpointer / recovery) or empty " +
       "(lock / autovacuum_scores).",
@@ -149,6 +151,7 @@ export const serverStatsTools = [
           "PostgreSQL 19+ only, absent below that. Tables ordered by autovacuum score DESC. Empty on a " +
             "failed fetch -- check `_warnings`.",
         ),
+      truncated: truncatedField("`autovacuum_scores`", "`autovacuumLimit`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -256,7 +259,8 @@ export const serverStatsTools = [
                  ${avFilter}
                  ORDER BY score DESC
                  LIMIT $1`,
-                [autovacuumLimit],
+                // limit + 1 so truncation is MEASURED, not guessed from the row count.
+                [autovacuumLimit + 1],
               )
             : Promise.resolve(null),
         ]);
@@ -266,6 +270,11 @@ export const serverStatsTools = [
         if (lockRes !== null && !lockRes.ok) warnings.push(`lock fetch failed: ${lockRes.error}`);
         if (recRes !== null && !recRes.ok) warnings.push(`recovery fetch failed: ${recRes.error}`);
         if (avRes !== null && !avRes.ok) warnings.push(`autovacuum_scores fetch failed: ${avRes.error}`);
+        // autovacuum_scores was asked for autovacuumLimit + 1 rows; a longer
+        // answer from a SUCCESSFUL fetch means the cap bit.
+        const capped = capRows(avRes?.ok ? (avRes.data ?? []) : [], autovacuumLimit);
+        const truncated = capped.truncated;
+        const autovacuumScores = capped.rows;
 
         return {
           ok: true,
@@ -278,9 +287,10 @@ export const serverStatsTools = [
               ? {
                   lock: lockRes?.ok ? (lockRes.data ?? []) : [],
                   recovery: recRes?.ok ? (recRes.data?.[0] ?? null) : null,
-                  autovacuum_scores: avRes?.ok ? (avRes.data ?? []) : [],
+                  autovacuum_scores: autovacuumScores,
                 }
               : {}),
+            ...(truncated ? { truncated: true } : {}),
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };

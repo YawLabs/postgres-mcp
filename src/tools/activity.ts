@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getServerVersionNum, PG17, PG18, PG19, withSharedClient } from "../api.js";
-import { warningsField } from "./output.js";
+import { capRows, truncatedField, warningsField } from "./output.js";
 
 /**
  * Live activity for maintenance operations in progress: one section per
@@ -180,7 +180,9 @@ export const activityTools = [
       "a wait can belong to a session in another database). `wait_event_type` / `wait_event` are " +
       "passed through verbatim -- postgres renames some between majors (a buffer-pin wait is " +
       "'BufferPin' through PG18 and 'Buffer' from 19 on) -- and `description` comes from " +
-      "`pg_wait_events` on PostgreSQL 17+ (the key is absent below 17).\n" +
+      "`pg_wait_events` on PostgreSQL 17+ (the key is absent below 17). `waits` is capped at " +
+      "`limit` (default 20, max 200); when the cap cut rows, `truncated: true` is set -- raise " +
+      "`limit` to see the rest.\n" +
       "A sub-query that fails (progress views are public, but a hardened deployment can still refuse " +
       "one) appends to `_warnings` and leaves that section empty; the rest of the response still returns.",
     annotations: {
@@ -226,6 +228,7 @@ export const activityTools = [
             "sessions (state 'idle' or 'idle in transaction...', waiting on ClientRead) and background " +
             "workers (state NULL) are excluded.",
         ),
+      truncated: truncatedField("`waits`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -418,7 +421,8 @@ LEFT JOIN pg_catalog.pg_wait_events w
              GROUP BY ${waitsGroupBy}
              ORDER BY count(*) DESC, a.wait_event_type, a.wait_event
              LIMIT $1`,
-            [limit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [limit + 1],
           ),
         ]);
 
@@ -438,7 +442,13 @@ LEFT JOIN pg_catalog.pg_wait_events w
         const cluster = section(cluRes, "cluster");
         const copy = section(copyRes, "copy");
         const baseBackup = section(bbRes, "base_backup");
-        const waits = section(waitsRes, "waits");
+        // The waits query asked for limit + 1 rows; a longer answer (from a
+        // SUCCESSFUL fetch) means the cap bit. section() always runs so a
+        // FAILED fetch still records its warning.
+        const waitsFetched = section(waitsRes, "waits");
+        const cappedWaits = capRows(waitsFetched, limit);
+        const waitsTruncated = cappedWaits.truncated;
+        const waits = cappedWaits.rows;
         // The gated repack section is only reported when it was issued.
         let repack: Record<string, unknown>[] | undefined;
         if (repRes !== null) {
@@ -460,6 +470,7 @@ LEFT JOIN pg_catalog.pg_wait_events w
               base_backup: baseBackup,
             },
             waits,
+            ...(waitsTruncated ? { truncated: true } : {}),
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),
           },
         };
