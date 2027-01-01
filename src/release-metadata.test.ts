@@ -229,6 +229,11 @@ describe("release.sh MCP Registry calls", () => {
     assert.match(releaseSh, /dLen > 100/, "the guard must enforce the 100-code-point description cap");
     assert.match(releaseSh, /tLen > 100/, "the guard must enforce the 100-code-point title cap");
     assert.match(releaseSh, /registryType !== "npm"/, "the guard must check packages[0].registryType");
+    assert.match(
+      releaseSh,
+      /pkg\.mcpName !== undefined && j\.name !== pkg\.mcpName/,
+      "the guard must check server.json name against package.json mcpName",
+    );
     assert.match(releaseSh, /server\.json violates the MCP Registry schema/, "the guard must fail the release");
   });
 });

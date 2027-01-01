@@ -683,6 +683,7 @@ if (j.title !== undefined) {
 const nLen = cp(j.name);
 if (nLen < 3 || nLen > 200) errs.push("name is " + nLen + " code points; the registry allows 3-200");
 else if (!/^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(j.name)) errs.push("name " + j.name + " does not match the registry pattern (namespace/server)");
+if (pkg.mcpName !== undefined && j.name !== pkg.mcpName) errs.push("name is " + JSON.stringify(j.name) + ", but package.json mcpName is " + JSON.stringify(pkg.mcpName));
 const p0 = (j.packages || [])[0] || {};
 if (p0.registryType !== "npm") errs.push("packages[0].registryType is " + JSON.stringify(p0.registryType) + ", expected \"npm\"");
 if (p0.identifier !== pkg.name) errs.push("packages[0].identifier is " + JSON.stringify(p0.identifier) + ", package.json name is " + JSON.stringify(pkg.name));

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Release tooling only: `release.sh`'s registry field-limit guard now also checks `server.json.name` against
+  `package.json.mcpName`**, matching the guard rolled out to the other YawLabs MCP repos. The registry proves
+  ownership by comparing the two, and a mismatch would otherwise surface at the publish step after the npm
+  publish had already gone out. `src/release-metadata.test.ts` asserts the check is in the guard.
+
 ## [0.18.1] - 2027-01-01
 
 ### Fixed
