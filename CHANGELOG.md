@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2027-01-01
+
 ### Fixed
 - **The MCP Registry publish for 0.18.0 failed with HTTP 422 (`expected length <= 100`)** -- `server.json`'s
   description had grown to 140 code points when the 0.18.0 features were added to it. It is now 97 code
