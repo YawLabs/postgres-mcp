@@ -96,6 +96,7 @@ interface StatsResponse {
     lock?: Record<string, unknown>[];
     recovery?: Record<string, unknown> | null;
     autovacuum_scores?: Record<string, unknown>[];
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -103,7 +104,11 @@ interface StatsResponse {
 describe("pg_server_stats (stubbed connect, no live DB)", () => {
   let seen: { sql: string; params: unknown[] }[] = [];
 
-  function installStub(versionNum: number | null = 190_000, failing: StatsCategory[] = []) {
+  function installStub(
+    versionNum: number | null = 190_000,
+    failing: StatsCategory[] = [],
+    autovacuumRowCount?: number,
+  ) {
     seen = [];
     stubPoolQuery(async (text) => {
       seen.push({ sql: text, params: [] });
@@ -114,6 +119,10 @@ describe("pg_server_stats (stubbed connect, no live DB)", () => {
       seen.push({ sql, params });
       const category = categorize(sql);
       if (failing.includes(category)) throw new Error("permission denied");
+      if (category === "autovacuum" && autovacuumRowCount !== undefined) {
+        const base = rowsFor(category)[0] ?? {};
+        return { rows: Array.from({ length: autovacuumRowCount }, (_, i) => ({ ...base, table: `t_${i}` })) };
+      }
       return { rows: rowsFor(category) };
     });
     stubConnect(() => client);
@@ -208,12 +217,13 @@ describe("pg_server_stats (stubbed connect, no live DB)", () => {
   it("passes autovacuumLimit and applies the default for direct callers; includeSystem controls the filter", async () => {
     installStub(190_000);
     await pgServerStats.handler({});
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "autovacuum")?.params, [25]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "autovacuum")?.params, [26]);
     assert.match(sqlFor("autovacuum"), /WHERE schemaname NOT IN \('pg_catalog', 'information_schema'\)/);
 
     installStub(190_000);
     await pgServerStats.handler({ autovacuumLimit: 7, includeSystem: true });
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "autovacuum")?.params, [7]);
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "autovacuum")?.params, [8]);
     assert.doesNotMatch(sqlFor("autovacuum"), /NOT IN \('pg_catalog'/);
   });
 
@@ -258,5 +268,87 @@ describe("pg_server_stats (stubbed connect, no live DB)", () => {
     assert.match((res.data?._warnings ?? []).join("\n"), /checkpointer fetch failed: permission denied/);
     const parsed = pgServerStats.outputSchema.safeParse(res.data);
     assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  });
+
+  // Truncation boundary: autovacuum_scores fetches autovacuumLimit + 1 rows and
+  // slices, so a result ending exactly on the cap is NOT truncated.
+  it("omits truncated when autovacuum_scores fits exactly on the cap", async () => {
+    installStub(190_000, [], 2);
+    const res = (await pgServerStats.handler({ autovacuumLimit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.autovacuum_scores?.length, 2);
+    const parsed = pgServerStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean })?.truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to autovacuumLimit when the query returns limit + 1 rows", async () => {
+    installStub(190_000, [], 3);
+    const res = (await pgServerStats.handler({ autovacuumLimit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.autovacuum_scores?.length, 2, "autovacuum_scores must carry exactly `autovacuumLimit` rows");
+    assert.equal((res.data?.autovacuum_scores?.at(-1) as { table?: string })?.table, "t_1");
+    const parsed = pgServerStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean })?.truncated, true);
+  });
+
+  it("a failed autovacuum_scores fetch is not reported as truncated", async () => {
+    installStub(190_000, ["autovacuum"]);
+    const res = (await pgServerStats.handler({})) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.deepEqual(res.data?.autovacuum_scores, []);
+  });
+
+  // The autovacuum_scores cap must not disturb the sibling PG19 sections: they
+  // are separate sub-queries, and a caller reading `lock` / `recovery` after a
+  // cut still needs them intact.
+  it("PG19 with a cut autovacuum_scores keeps lock and recovery intact", async () => {
+    installStub(190_000, [], 3);
+    const res = (await pgServerStats.handler({ autovacuumLimit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.deepEqual(res.data?.lock, rowsFor("lock"), "the lock section must be untouched by the cap");
+    assert.deepEqual(res.data?.recovery, RECOVERY_ROW, "the recovery row must be untouched by the cap");
+    assert.ok((res.data?.autovacuum_scores?.length ?? 0) === 2, "autovacuum_scores carries exactly the cap");
+    const parsed = pgServerStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    const d = parsed.data as {
+      truncated?: boolean;
+      lock?: unknown[];
+      recovery?: unknown;
+    };
+    assert.equal(d.truncated, true);
+    assert.deepEqual(d.lock, rowsFor("lock"));
+    assert.deepEqual(d.recovery, RECOVERY_ROW);
+  });
+
+  // Below PG19 there is no pg_stat_autovacuum_scores view at all. A stub that
+  // hands back more rows than the limit anyway must not make the flag fire --
+  // the section was never issued, so there is nothing the cap could have cut.
+  it("below PG19 with an over-limit autovacuum stub, truncated is still never set", async () => {
+    installStub(180_000, [], 5);
+    const res = (await pgServerStats.handler({ autovacuumLimit: 2 })) as StatsResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal("autovacuum_scores" in (res.data ?? {}), false, "the key stays absent below PG19");
+  });
+
+  // The rendered `truncated` description must name its own knob. A duplicated
+  // template (the "raise ... to see the rest" phrase appearing twice, or the
+  // generic `limit` pasted in where `autovacuumLimit` belongs) reads as a tool
+  // bug in the description rather than an instruction.
+  it("the `truncated` description names autovacuumLimit, not the generic limit, and says 'to see the rest' once", () => {
+    const desc = pgServerStats.outputSchema.shape.truncated.description ?? "";
+    assert.ok(desc.length > 0, "the field must carry a description");
+    assert.doesNotMatch(desc, /raise `limit` to see the rest/, "pg_server_stats' knob is autovacuumLimit");
+    assert.match(desc, /raise `autovacuumLimit` to see the rest/);
+    const hits = desc.match(/to see the rest/g) ?? [];
+    assert.equal(hits.length, 1, `the phrase repeats ${hits.length}x: ${desc}`);
+    assert.equal(desc.match(/`autovacuumLimit`/g)?.length, 2, `knob should appear twice: ${desc}`);
   });
 });

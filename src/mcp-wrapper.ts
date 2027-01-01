@@ -86,11 +86,15 @@ function requestSignalOf(ctx: ToolCallContext | undefined): AbortSignal | undefi
  * object.
  *
  * A bare array is wrapped as `{ rows: [...] }`: structuredContent must be a JSON
- * object, and the list tools (pg_list_schemas, pg_list_tables, pg_search_columns,
- * ...) resolve to arrays. The `content` text keeps the unwrapped array, so no
- * client reading it today sees a changed payload. tools/output.ts:rowsOutput is
- * the schema half of this wrap -- change one and the other has to follow, or the
- * SDK rejects every one of those tools' responses.
+ * object, and most list tools (pg_list_schemas, pg_search_columns, ...) resolve
+ * to arrays. The `content` text keeps the unwrapped array, so no client reading
+ * it today sees a changed payload. tools/output.ts:rowsOutput is the schema half
+ * of this wrap -- change one and the other has to follow, or the SDK rejects
+ * every one of those tools' responses. pg_list_tables / pg_list_views /
+ * pg_list_functions and the four capped tools in admin.ts resolve to the
+ * `{rows, truncated?}` OBJECT directly (a truncated list cannot be a bare
+ * array), so they pass through un-wrapped here and their `content` text is the
+ * same object.
  *
  * Returns undefined when the payload is neither object nor array. A handler
  * resolving to a bare number/string/boolean has no object form, and inventing a

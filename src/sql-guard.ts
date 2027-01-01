@@ -249,6 +249,26 @@ export function leadingKeyword(sql: string): string | null {
 }
 
 /**
+ * The statement's first `max` bare words, uppercased, after whitespace and
+ * comments BETWEEN them too (`/* c *\/ ROLLBACK /* c *\/ TO SAVEPOINT`), so a
+ * caller matching a multi-word form (`ROLLBACK [WORK|TRANSACTION] [AND [NO]
+ * CHAIN] TO`) is not fooled by a comment or by a leading-trivia anchor. Stops
+ * at the first non-word, so punctuation ends the sequence.
+ */
+export function leadingWords(sql: string, max: number): string[] {
+  const words: string[] = [];
+  let i = skipTrivia(sql, 0);
+  while (words.length < max) {
+    const ch = sql[i];
+    if (ch === undefined || !isIdentStart(ch)) break;
+    const end = wordEnd(sql, i);
+    words.push(sql.slice(i, end).toUpperCase());
+    i = skipTrivia(sql, end);
+  }
+  return words;
+}
+
+/**
  * Index of the quote that continues a string literal closed just before
  * `start`, or -1. PostgreSQL joins two literals separated only by whitespace
  * holding a newline (line comments allowed, block comments not), and reads the

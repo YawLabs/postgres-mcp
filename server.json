@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.YawLabs/postgres-mcp",
-  "description": "PostgreSQL MCP server - query, schema introspection, explain, and health checks for AI assistants",
+  "description": "PostgreSQL MCP server - query, batch scripts, schema introspection, TypeScript type generation, explain, and health checks for AI assistants",
   "title": "PostgreSQL MCP Server",
   "repository": {
     "url": "https://github.com/YawLabs/postgres-mcp",
@@ -28,13 +28,13 @@
         },
         {
           "name": "ALLOW_WRITES",
-          "description": "Set to 1 to let pg_query run writes and pg_kill signal backends. Leave unset for read-only (the default).",
+          "description": "Set to 1 to let pg_query run writes, pg_batch run a multi-statement script (in every mode), pg_explain ANALYZE a write, and pg_kill signal backends. Leave unset for read-only (the default).",
           "isRequired": false,
           "format": "string"
         },
         {
           "name": "POSTGRES_REQUIRE_APPROVAL",
-          "description": "Set to 1 to mark pg_query, pg_explain and pg_kill with _meta anthropic/requiresUserInteraction so clients prompt even on an allow-rule.",
+          "description": "Set to 1 to mark pg_query, pg_batch, pg_explain and pg_kill with _meta anthropic/requiresUserInteraction so clients prompt even on an allow-rule.",
           "isRequired": false,
           "format": "string"
         }

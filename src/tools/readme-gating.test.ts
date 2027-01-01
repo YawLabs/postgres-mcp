@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { activityTools } from "./activity.js";
 import { adminTools } from "./admin.js";
+import { batchTools } from "./batch.js";
 import { explainTools } from "./explain.js";
 import { healthTools } from "./health.js";
 import { indexAdvisorTools } from "./index-advisor.js";
@@ -12,15 +13,16 @@ import { schemaTools } from "./schemas.js";
 import { serverStatsTools } from "./server-stats.js";
 import { settingsTools } from "./settings.js";
 import { statsTools } from "./stats.js";
+import { typecodegenTools } from "./typecodegen.js";
 
 // Mirrors `allTools` in index.ts, like tools.test.ts does and for the same
 // reason: index.ts starts the server on import, so it cannot be imported here.
-// Keyed by the module's export name so the first test below can hold this list
-// against the spreads index.ts actually registers, the same check tools.test.ts
-// makes: a module added only to index.ts would otherwise have its tools escape
-// the gating lists below entirely.
+// tools.test.ts holds this list against the spreads index.ts actually
+// registers, so a module added only to index.ts fails there; this file then
+// checks the gating lines below against every tool in that list.
 const toolModules = {
   queryTools,
+  batchTools,
   schemaTools,
   explainTools,
   indexAdvisorTools,
@@ -31,6 +33,7 @@ const toolModules = {
   settingsTools,
   activityTools,
   serverStatsTools,
+  typecodegenTools,
 };
 const allTools = Object.values(toolModules).flat();
 
@@ -167,17 +170,6 @@ describe("README and tool text do not oversell read-only", () => {
 });
 
 describe("README per-tool gating lists", () => {
-  it("check every tool module index.ts registers, in the same order", () => {
-    // Read as text for the reason above. Runs from dist/tools/, two levels
-    // below the repo root.
-    const indexSrc = readFileSync(new URL("../../src/index.ts", import.meta.url), "utf8");
-    const block = /const allTools = \[([^\]]*)\];/.exec(indexSrc)?.[1];
-    assert.ok(block !== undefined, "index.ts no longer declares `const allTools = [...]`");
-    const registered = [...block.matchAll(/\.\.\.(\w+)/g)].map((m) => m[1]);
-    assert.ok(registered.length > 0, "no ...xxxTools spreads found in index.ts's allTools");
-    assert.deepEqual(Object.keys(toolModules), registered);
-  });
-
   it("parse to a plausible number of names, so a reworded line cannot make this test vacuous", () => {
     const { autoAllow, alwaysPrompt } = lists();
     assert.ok(autoAllow.length >= 10, `Auto-allow parsed to ${autoAllow.length} names: ${autoAllow.join(", ")}`);

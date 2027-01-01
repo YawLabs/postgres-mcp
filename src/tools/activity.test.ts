@@ -70,6 +70,7 @@ interface ActivityResponse {
     server_version_num: number;
     progress: Record<string, Record<string, unknown>[] | undefined>;
     waits: Record<string, unknown>[];
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -77,7 +78,7 @@ interface ActivityResponse {
 describe("pg_activity (stubbed connect, no live DB)", () => {
   let seen: { sql: string; params: unknown[] }[] = [];
 
-  function installStub(versionNum: number | null = 190_000, failing: ActivityCategory[] = []) {
+  function installStub(versionNum: number | null = 190_000, failing: ActivityCategory[] = [], waitsRowCount?: number) {
     seen = [];
     stubPoolQuery(async (text) => {
       seen.push({ sql: text, params: [] });
@@ -88,6 +89,10 @@ describe("pg_activity (stubbed connect, no live DB)", () => {
       seen.push({ sql, params });
       const category = categorize(sql);
       if (failing.includes(category)) throw new Error("permission denied");
+      if (category === "waits" && waitsRowCount !== undefined) {
+        const base = rowsFor(category)[0] ?? {};
+        return { rows: Array.from({ length: waitsRowCount }, (_, i) => ({ ...base, wait_event: `Event${i}` })) };
+      }
       return { rows: rowsFor(category) };
     });
     stubConnect(() => client);
@@ -232,10 +237,11 @@ describe("pg_activity (stubbed connect, no live DB)", () => {
   it("passes the limit to the waits query and re-applies the default for direct callers", async () => {
     installStub(190_000);
     await pgActivity.handler({});
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "waits")?.params, [20]);
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "waits")?.params, [21]);
     installStub(190_000);
     await pgActivity.handler({ limit: 5 });
-    assert.deepEqual(seen.find((q) => categorize(q.sql) === "waits")?.params, [5]);
+    assert.deepEqual(seen.find((q) => categorize(q.sql) === "waits")?.params, [6]);
   });
 
   // The waits summary used to list idle clients (state='idle', wait event
@@ -296,5 +302,45 @@ describe("pg_activity (stubbed connect, no live DB)", () => {
     assert.deepEqual(res.data?.waits, rowsFor("waits"));
     const parsed = pgActivity.outputSchema.safeParse(res.data);
     assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  });
+
+  // Truncation boundary: the waits query fetches limit + 1 rows and slices, so
+  // a result ending exactly on the cap is NOT truncated.
+  it("omits truncated when waits fits exactly on the cap", async () => {
+    installStub(190_000, [], 2);
+    const res = (await pgActivity.handler({ limit: 2 })) as ActivityResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.equal(res.data?.waits.length, 2);
+    const parsed = pgActivity.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean } | undefined)?.truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to limit when waits returns limit + 1 rows", async () => {
+    installStub(190_000, [], 3);
+    const res = (await pgActivity.handler({ limit: 2 })) as ActivityResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data?.truncated, true);
+    assert.equal(res.data?.waits.length, 2, "waits must carry exactly `limit` rows");
+    assert.equal(res.data?.waits.at(-1)?.wait_event, "Event1");
+    const parsed = pgActivity.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean } | undefined)?.truncated, true);
+  });
+
+  it("a failed waits fetch is not reported as truncated", async () => {
+    installStub(190_000, ["waits"]);
+    const res = (await pgActivity.handler({})) as ActivityResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in (res.data ?? {}), false);
+    assert.deepEqual(res.data?.waits, []);
+    // The failure is still surfaced -- and only through _warnings, which is
+    // the signal that distinguishes "no waits" from "could not look".
+    assert.match((res.data?._warnings ?? []).join("\n"), /waits fetch failed: permission denied/);
+    const parsed = pgActivity.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean } | undefined)?.truncated, undefined);
   });
 });

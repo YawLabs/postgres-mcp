@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { userSchemaFilter, withSharedClient } from "../api.js";
-import { warningsField } from "./output.js";
+import { capRows, truncatedField, warningsField } from "./output.js";
 
 export const healthTools = [
   {
@@ -40,6 +40,8 @@ export const healthTools = [
       "`temp_bytes` (work_mem spills), `conflicts` (recovery conflicts, only ever non-zero on a " +
       "replica), `blks_hit` / `blks_read` / `cache_hit_ratio`, and `stats_reset`. Every counter " +
       "is CUMULATIVE since stats_reset, not a rate -- interpret them against that timestamp.\n" +
+      "`active_queries` is capped at `activeQueryLimit` (default 10, max 100); when the cap cut " +
+      "rows, `truncated: true` is set -- raise `activeQueryLimit` to see the rest. " +
       "Sub-queries that fail (several of these are permission-gated on managed providers) append " +
       "to `_warnings` and leave their field null; the rest of the snapshot still returns.",
     annotations: {
@@ -166,6 +168,7 @@ export const healthTools = [
         .nullable()
         .optional()
         .describe("User tables and partitioned tables, as a decimal string."),
+      truncated: truncatedField("`active_queries`", "`activeQueryLimit`"),
       _warnings: warningsField,
     }),
     handler: async (input: unknown) => {
@@ -363,7 +366,8 @@ export const healthTools = [
                AND pid <> pg_backend_pid()
              ORDER BY query_start ASC NULLS LAST
              LIMIT $1`,
-            [activeQueryLimit],
+            // limit + 1 so truncation is MEASURED, not guessed from the row count.
+            [activeQueryLimit + 1],
           ),
           run<{
             deadlocks: string;
@@ -443,6 +447,11 @@ export const healthTools = [
         if (!activeRes.ok) warnings.push(`active_queries fetch failed: ${activeRes.error}`);
         if (!dbStatsRes.ok) warnings.push(`database_stats fetch failed: ${dbStatsRes.error}`);
         if (!tableCountRes.ok) warnings.push(`table_count fetch failed: ${tableCountRes.error}`);
+        // The active-queries query asked for activeQueryLimit + 1 rows; a
+        // longer answer means the cap bit.
+        const capped = capRows(activeRes.ok ? (activeRes.data ?? []) : [], activeQueryLimit);
+        const truncated = capped.truncated;
+        const activeQueries = capped.rows;
 
         return {
           ok: true,
@@ -458,7 +467,8 @@ export const healthTools = [
             // key never goes missing.
             database: sizeRes.ok ? (sizeRes.data?.[0] ?? null) : null,
             connections: connsRes.ok ? (connsRes.data?.[0] ?? null) : null,
-            active_queries: activeRes.ok ? (activeRes.data ?? []) : [],
+            active_queries: activeQueries,
+            ...(truncated ? { truncated: true } : {}),
             database_stats: dbStatsRes.ok ? (dbStatsRes.data?.[0] ?? null) : null,
             table_count: tableCountRes.ok ? (tableCountRes.data?.[0]?.count ?? null) : null,
             ...(warnings.length > 0 ? { _warnings: warnings } : {}),

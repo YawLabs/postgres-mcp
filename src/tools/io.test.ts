@@ -106,6 +106,7 @@ interface IoResponse {
     io: Record<string, unknown>[] | null;
     io_method?: string | null;
     in_flight?: Record<string, unknown>[] | null;
+    truncated?: boolean;
     _warnings?: string[];
   };
 }
@@ -121,7 +122,11 @@ describe("pg_io_stats (stubbed connect, no live DB)", () => {
    *   permission-gated catalogs on managed providers (pg_stat_io and pg_aios
    *   are both superuser / pg_monitor gated on several of them).
    */
-  function installStub(versionNum: number | null, failing: IoCategory[] = []) {
+  function installStub(
+    versionNum: number | null,
+    failing: IoCategory[] = [],
+    counts: { io?: number; aios?: number } = {},
+  ) {
     seen = [];
     connectCalls = 0;
     stubPoolQuery(async (text) => {
@@ -131,8 +136,18 @@ describe("pg_io_stats (stubbed connect, no live DB)", () => {
 
     const client = stubClient(async (sql: string, params: unknown[] = []) => {
       seen.push({ sql, params });
-      if (failing.includes(categorize(sql))) throw new Error("permission denied for view");
-      return { rows: rowsFor(sql) };
+      const category = categorize(sql);
+      if (failing.includes(category)) throw new Error("permission denied for view");
+      const base = rowsFor(sql);
+      if (category === "io" && counts.io !== undefined) {
+        return { rows: Array.from({ length: counts.io }, () => base[0]) };
+      }
+      if (category === "aios" && counts.aios !== undefined) {
+        return {
+          rows: Array.from({ length: counts.aios }, (_, i) => ({ ...(base[0] ?? {}), io_id: i })),
+        };
+      }
+      return { rows: base };
     });
     stubConnect(() => {
       connectCalls += 1;
@@ -334,15 +349,16 @@ describe("pg_io_stats (stubbed connect, no live DB)", () => {
     const res = (await pgIoStats.handler({})) as IoResponse;
     // Direct callers bypass the schema, so an un-defaulted `limit` binds
     // undefined into `LIMIT $1` and errors at bind time rather than defaulting.
+    // limit + 1 so truncation is MEASURED, not guessed from the row count.
     assert.deepEqual(
       seen.find((s) => categorize(s.sql) === "io")?.params,
-      [200],
-      "the pg_stat_io query should bind the re-applied limit default",
+      [201],
+      "the pg_stat_io query should bind the re-applied limit default (+1)",
     );
     assert.deepEqual(
       seen.find((s) => categorize(s.sql) === "aios")?.params,
-      [200],
-      "the pg_aios query should bind the same re-applied default",
+      [201],
+      "the pg_aios query should bind the same re-applied default (+1)",
     );
     // includeZeroRows defaults to false, and that default is what emits the
     // all-zero filter; losing it silently returns the full noisy matrix.
@@ -354,11 +370,99 @@ describe("pg_io_stats (stubbed connect, no live DB)", () => {
     installStub(180_000);
     const res = (await pgIoStats.handler({ includeZeroRows: true, limit: 7 })) as IoResponse;
     assert.doesNotMatch(sqlFor("io"), /WHERE/);
-    assert.deepEqual(seen.find((s) => categorize(s.sql) === "io")?.params, [7]);
-    assert.deepEqual(seen.find((s) => categorize(s.sql) === "aios")?.params, [7]);
+    assert.deepEqual(seen.find((s) => categorize(s.sql) === "io")?.params, [8]);
+    assert.deepEqual(seen.find((s) => categorize(s.sql) === "aios")?.params, [8]);
     // Echoed because it changes what an empty `io` array MEANS: with the filter
     // on, empty is "no recorded I/O anywhere"; with it off, empty is "the view
     // itself returned nothing".
     assert.equal(res.data.include_zero_rows, true);
+  });
+
+  // ── Truncation boundary ────────────────────────────────────────────────
+  // Both capped queries fetch limit + 1 rows and slice, so a result ending
+  // exactly on the cap is NOT truncated.
+
+  it("omits truncated when io and in_flight fit exactly on the cap", async () => {
+    installStub(180_000, [], { io: 2, aios: 2 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in res.data, false);
+    assert.equal(res.data.io?.length, 2);
+    assert.equal(res.data.in_flight?.length, 2);
+    const parsed = pgIoStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
+  });
+
+  it("sets truncated: true and slices to limit when io returns limit + 1 rows", async () => {
+    installStub(180_000, [], { io: 3, aios: 1 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true);
+    assert.equal(res.data.io?.length, 2, "io must carry exactly `limit` rows");
+    assert.equal(res.data.in_flight?.length, 1);
+    const parsed = pgIoStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    // Declared, not merely tolerated: Zod strips an undeclared key.
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("sets truncated: true and slices to limit when in_flight returns limit + 1 rows", async () => {
+    installStub(180_000, [], { io: 1, aios: 3 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true);
+    assert.equal(res.data.in_flight?.length, 2, "in_flight must carry exactly `limit` rows");
+    assert.equal(res.data.in_flight?.at(-1)?.io_id, 1);
+    const parsed = pgIoStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("a refused io / in_flight fetch is not reported as truncated", async () => {
+    installStub(180_000, ["io", "aios"]);
+    const res = (await pgIoStats.handler({})) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in res.data, false);
+    assert.equal(res.data.io, null);
+    assert.equal(res.data.in_flight, null);
+  });
+
+  // PG16/17 have no pg_aios view at all, so `in_flight` is never a candidate
+  // for truncation -- but a cut `io` list still must report it.
+  it("PG17 with a cut io list reports truncated and keeps in_flight / io_method absent", async () => {
+    installStub(170_000, [], { io: 3 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.truncated, true, "a cut io list on PG17 is still truncated");
+    assert.equal(res.data.io?.length, 2, "io must carry exactly `limit` rows");
+    // Absent, not null and not []: this server cannot look at all.
+    assert.equal("in_flight" in res.data, false);
+    assert.equal("io_method" in res.data, false);
+    const parsed = pgIoStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, true);
+  });
+
+  it("PG17 with io exactly on the cap omits truncated and keeps both keys absent", async () => {
+    installStub(170_000, [], { io: 2 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal("truncated" in res.data, false);
+    assert.equal("in_flight" in res.data, false);
+    assert.equal("io_method" in res.data, false);
+  });
+
+  it("PG18 with a failed pg_aios fetch reports in_flight: null and NOT truncated", async () => {
+    installStub(180_000, ["aios"], { io: 2 });
+    const res = (await pgIoStats.handler({ limit: 2 })) as IoResponse;
+    assert.equal(res.ok, true);
+    assert.equal(res.data.in_flight, null, "a denied fetch is null, never a sliced []");
+    assert.equal("truncated" in res.data, false, "a failed fetch must not be reported as truncated");
+    assert.equal(res.data.io?.length, 2);
+    assert.match((res.data._warnings ?? []).join("\n"), /in_flight fetch failed/);
+    const parsed = pgIoStats.outputSchema.safeParse(res.data);
+    assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+    assert.equal((parsed.data as { truncated?: boolean }).truncated, undefined);
   });
 });

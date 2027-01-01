@@ -41,10 +41,35 @@ import {
 } from "./fixtures.js";
 
 const listSchemas = schemaTools.find((t) => t.name === "pg_list_schemas")!;
-const listTables = schemaTools.find((t) => t.name === "pg_list_tables")!;
+const listTablesTool = schemaTools.find((t) => t.name === "pg_list_tables")!;
 const describeTable = schemaTools.find((t) => t.name === "pg_describe_table")!;
-const listViews = schemaTools.find((t) => t.name === "pg_list_views")!;
-const listFunctions = schemaTools.find((t) => t.name === "pg_list_functions")!;
+const listViewsTool = schemaTools.find((t) => t.name === "pg_list_views")!;
+const listFunctionsTool = schemaTools.find((t) => t.name === "pg_list_functions")!;
+
+/**
+ * The schema list tools return the `{rows, truncated?}` envelope now (the same
+ * shape the other capped tools use). These adapters unwrap `rows` so the
+ * per-tool content assertions below keep reading a plain array; the envelope
+ * itself is pinned by the "list tools report truncated" cases in
+ * schemas-improvements.test.ts and in this file's wildcard describe block.
+ */
+function unwrapList<T extends { handler: (input: unknown) => Promise<unknown> }>(tool: T): T {
+  return {
+    ...tool,
+    handler: async (input: unknown) => {
+      const res = (await tool.handler(input)) as {
+        ok: boolean;
+        data?: { rows?: unknown[]; truncated?: boolean };
+        error?: string;
+      };
+      if (!res.ok) return res;
+      return { ok: true, data: res.data?.rows ?? [], ...(res.data?.truncated ? { truncated: true } : {}) };
+    },
+  } as T;
+}
+const listTables = unwrapList(listTablesTool);
+const listViews = unwrapList(listViewsTool);
+const listFunctions = unwrapList(listFunctionsTool);
 const listExtensions = schemaTools.find((t) => t.name === "pg_list_extensions")!;
 const searchColumns = schemaTools.find((t) => t.name === "pg_search_columns")!;
 
@@ -101,6 +126,26 @@ type DescribedReferencedBy = {
   has_period?: boolean;
 };
 
+type DescribedIndex = {
+  name: string;
+  definition: string;
+  is_unique: boolean;
+  is_primary: boolean;
+  valid: boolean;
+  ready: boolean;
+};
+
+type DescribedTrigger = { name: string; definition: string; enabled: string };
+
+type DescribedPolicy = {
+  name: string;
+  permissive: string;
+  roles: string[];
+  cmd: string;
+  qual: string | null;
+  with_check: string | null;
+};
+
 type DescribedTable = {
   kind: string;
   comment: string | null;
@@ -109,7 +154,15 @@ type DescribedTable = {
   foreign_keys: DescribedForeignKey[];
   referenced_by: DescribedReferencedBy[];
   constraints: DescribedConstraint[];
-  indexes: { name: string; definition: string; is_unique: boolean; is_primary: boolean }[];
+  indexes: DescribedIndex[];
+  invalid_indexes: string[];
+  triggers: DescribedTrigger[];
+  rls_enabled: boolean;
+  rls_forced: boolean;
+  policies: DescribedPolicy[];
+  estimated_rows: number | null;
+  total_size_bytes: string | null;
+  relation_size_bytes: string | null;
   _warnings?: string[];
 };
 
@@ -840,6 +893,248 @@ describe("integration: schema tools", { skip: !integrationEnabled() }, () => {
       const restored = await describeFixtureTable("user_post_counts");
       assert.equal(restored.comment, null, "cleanup should restore the uncommented view state");
     });
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Triggers / RLS / invalid index / storage. Each block builds its own
+    // scratch relation inside FIXTURE_SCHEMA and drops it in a finally, so the
+    // fixture's table set is unchanged for the listing tests above and below.
+    // ─────────────────────────────────────────────────────────────────────
+
+    it("reports non-internal triggers with their definition and enabled state", async () => {
+      const table = "probe_trigger";
+      const fn = "probe_trigger_fn";
+      const trigger = "probe_trigger_bi";
+      const setup = await runInternal(
+        `DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE;` +
+          ` DROP FUNCTION IF EXISTS ${FIXTURE_SCHEMA}.${fn}();` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${table} (id int PRIMARY KEY, v text);` +
+          ` CREATE FUNCTION ${FIXTURE_SCHEMA}.${fn}() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;` +
+          ` CREATE TRIGGER ${trigger} BEFORE INSERT ON ${FIXTURE_SCHEMA}.${table}` +
+          ` FOR EACH ROW EXECUTE FUNCTION ${FIXTURE_SCHEMA}.${fn}()`,
+      );
+      assert.equal(setup.ok, true, `trigger fixture setup failed: ${setup.error}`);
+      try {
+        const plain = await describeFixtureTable(table);
+        assert.deepEqual(
+          plain.triggers.map((t) => t.name),
+          [trigger],
+          `expected exactly the one non-internal trigger, got ${JSON.stringify(plain.triggers)}`,
+        );
+        assert.match(plain.triggers[0].definition, /CREATE TRIGGER/i);
+        assert.match(plain.triggers[0].definition, /BEFORE INSERT/);
+        // The default is enabled ('O' -> 'origin'), never the raw letter.
+        assert.equal(plain.triggers[0].enabled, "origin");
+
+        const disabled = await runInternal(`ALTER TABLE ${FIXTURE_SCHEMA}.${table} DISABLE TRIGGER ${trigger}`);
+        assert.equal(disabled.ok, true, `DISABLE TRIGGER failed: ${disabled.error}`);
+        const off = await describeFixtureTable(table);
+        assert.equal(off.triggers[0]?.enabled, "disabled", "a disabled trigger must report enabled: 'disabled'");
+      } finally {
+        await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE`);
+        await runInternal(`DROP FUNCTION IF EXISTS ${FIXTURE_SCHEMA}.${fn}()`);
+      }
+    });
+
+    it("reports RLS flags and policies from pg_policies", async () => {
+      const table = "probe_rls";
+      const setup = await runInternal(
+        `DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE;` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${table} (id int PRIMARY KEY, v text);` +
+          ` ALTER TABLE ${FIXTURE_SCHEMA}.${table} ENABLE ROW LEVEL SECURITY;` +
+          ` CREATE POLICY probe_rls_sel ON ${FIXTURE_SCHEMA}.${table}` +
+          ` FOR SELECT TO PUBLIC USING (v <> 'x');` +
+          ` CREATE POLICY probe_rls_ins ON ${FIXTURE_SCHEMA}.${table}` +
+          ` AS RESTRICTIVE FOR INSERT TO postgres WITH CHECK (true)`,
+      );
+      assert.equal(setup.ok, true, `RLS fixture setup failed: ${setup.error}`);
+      try {
+        const data = await describeFixtureTable(table);
+        assert.equal(data.rls_enabled, true);
+        assert.equal(data.rls_forced, false, "FORCE ROW LEVEL SECURITY was not set");
+        const policies = Object.fromEntries(data.policies.map((p) => [p.name, p]));
+        assert.deepEqual(Object.keys(policies).sort(), ["probe_rls_ins", "probe_rls_sel"]);
+        assert.equal(policies.probe_rls_sel?.permissive, "PERMISSIVE");
+        assert.equal(policies.probe_rls_sel?.cmd, "SELECT");
+        assert.deepEqual(
+          policies.probe_rls_sel?.roles,
+          ["public"],
+          "roles is a text[] array, not the raw '{public}' literal",
+        );
+        assert.match(policies.probe_rls_sel?.qual ?? "", /v <> 'x'/);
+        assert.equal(policies.probe_rls_sel?.with_check, null);
+        assert.equal(policies.probe_rls_ins?.permissive, "RESTRICTIVE");
+        assert.equal(policies.probe_rls_ins?.cmd, "INSERT");
+        assert.deepEqual(policies.probe_rls_ins?.roles, ["postgres"]);
+        assert.equal(policies.probe_rls_ins?.qual, null);
+        assert.equal(policies.probe_rls_ins?.with_check, "true");
+
+        // Control: a plain table in the same schema has no RLS, and the tool
+        // says so rather than leaving the flags out.
+        const posts = await describeFixtureTable("posts");
+        assert.equal(posts.rls_enabled, false);
+        assert.equal(posts.rls_forced, false);
+        assert.deepEqual(posts.policies, []);
+      } finally {
+        await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE`);
+      }
+    });
+
+    it("reports valid/ready on healthy indexes and an empty invalid_indexes", async () => {
+      const data = await describeFixtureTable("posts");
+      assert.ok(data.indexes.length > 0, "posts should have indexes");
+      for (const idx of data.indexes) {
+        assert.equal(idx.valid, true, `${idx.name}: a live index must report valid: true`);
+        assert.equal(idx.ready, true, `${idx.name}: a live index must report ready: true`);
+      }
+      assert.deepEqual(data.invalid_indexes, []);
+      assert.ok(
+        !(data._warnings ?? []).some((w) => w.includes("ignored by the planner")),
+        `a healthy table must not warn about invalid indexes: ${JSON.stringify(data._warnings)}`,
+      );
+    });
+
+    // A failed CREATE UNIQUE INDEX CONCURRENTLY leaves the index behind with
+    // indisvalid = false, and the planner ignores it. Built on duplicate data
+    // so the build fails deterministically -- no timing or lock games needed.
+    it("flags an invalid index (failed CREATE INDEX CONCURRENTLY) in indexes, invalid_indexes and _warnings", async () => {
+      const table = "probe_invalid_idx";
+      const badIndex = "probe_invalid_idx_bad";
+      const setup = await runInternal(
+        `DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE;` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${table} (id int PRIMARY KEY, v text);` +
+          ` INSERT INTO ${FIXTURE_SCHEMA}.${table} VALUES (1, 'dup'), (2, 'dup')`,
+      );
+      assert.equal(setup.ok, true, `invalid-index fixture setup failed: ${setup.error}`);
+      try {
+        const build = await runInternal(
+          `CREATE UNIQUE INDEX CONCURRENTLY ${badIndex} ON ${FIXTURE_SCHEMA}.${table} (v)`,
+        );
+        assert.equal(build.ok, false, "the duplicate data should have made CREATE UNIQUE INDEX CONCURRENTLY fail");
+
+        const data = await describeFixtureTable(table);
+        const bad = data.indexes.find((i) => i.name === badIndex);
+        assert.ok(bad, `expected ${badIndex} in indexes, got ${JSON.stringify(data.indexes.map((i) => i.name))}`);
+        assert.equal(bad.valid, false, "a failed concurrent build leaves indisvalid = false");
+        assert.deepEqual(data.invalid_indexes, [badIndex]);
+        assert.match(
+          (data._warnings ?? []).join("\n"),
+          /invalid and ignored by the planner: probe_invalid_idx_bad/,
+          `expected an invalid-index warning, got ${JSON.stringify(data._warnings)}`,
+        );
+        // The primary key is still healthy and must not be swept into the list.
+        const pk = data.indexes.find((i) => i.is_primary);
+        assert.equal(pk?.valid, true);
+      } finally {
+        await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE`);
+      }
+    });
+
+    it("reports estimated_rows and sizes for an ordinary table, and nulls them for a view", async () => {
+      const table = "probe_sizes";
+      const setup = await runInternal(
+        `DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE;` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${table} (id int PRIMARY KEY, payload text);` +
+          ` INSERT INTO ${FIXTURE_SCHEMA}.${table} SELECT g, repeat('x', 50) FROM generate_series(1, 200) g;` +
+          ` ANALYZE ${FIXTURE_SCHEMA}.${table}`,
+      );
+      assert.equal(setup.ok, true, `sizes fixture setup failed: ${setup.error}`);
+      try {
+        const data = await describeFixtureTable(table);
+        assert.equal(data.estimated_rows, 200, "ANALYZE just ran, so reltuples should be 200");
+        assert.equal(typeof data.total_size_bytes, "string", "total_size_bytes is a decimal string, not a number");
+        assert.equal(typeof data.relation_size_bytes, "string");
+        assert.ok(
+          Number(data.total_size_bytes) > 0,
+          `total_size_bytes should be positive, got ${data.total_size_bytes}`,
+        );
+        assert.ok(
+          Number(data.relation_size_bytes) > 0,
+          `relation_size_bytes should be positive, got ${data.relation_size_bytes}`,
+        );
+        // Total includes the primary key index, so it is >= the relation alone.
+        assert.ok(Number(data.total_size_bytes) >= Number(data.relation_size_bytes));
+
+        // Never analyzed: a freshly created table reports null, not -1.
+        const fresh = "probe_never_analyzed";
+        const created = await runInternal(`CREATE TABLE ${FIXTURE_SCHEMA}.${fresh} (id int)`);
+        assert.equal(created.ok, true, `fresh table create failed: ${created.error}`);
+        try {
+          const unanalyzed = await describeFixtureTable(fresh);
+          assert.equal(unanalyzed.estimated_rows, null, "reltuples = -1 must surface as null, never as -1");
+          assert.equal(unanalyzed.total_size_bytes, "0", "an empty freshly created heap table has a 0-byte total");
+        } finally {
+          await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${fresh} CASCADE`);
+        }
+
+        // A view is not a heap relation: the size functions do not apply, and
+        // the tool must say so with a null instead of erroring.
+        const view = await describeFixtureTable("user_post_counts");
+        assert.equal(view.total_size_bytes, null, "a plain view has no total relation size");
+        assert.equal(view.relation_size_bytes, null);
+        assert.equal(view.triggers.length, 0);
+        assert.deepEqual(view.policies, []);
+        assert.equal(
+          view._warnings,
+          undefined,
+          `a null size on a view is an expected answer, not a failed fetch: ${JSON.stringify(view._warnings)}`,
+        );
+      } finally {
+        await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${table} CASCADE`);
+      }
+    });
+
+    // A partitioned parent's own pg_total_relation_size is 0 -- the rows live
+    // in its partitions. Reporting that 0 would read as "this table is empty"
+    // for a table with gigabytes of data, so the size is summed over the
+    // partition tree instead.
+    it("sums the sizes of a partitioned parent over its partitions instead of reporting 0", async () => {
+      const parent = "probe_partitioned_size";
+      const child = "probe_partitioned_size_2026";
+      const setup = await runInternal(
+        `DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${parent} CASCADE;` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${parent} (id int, d date) PARTITION BY RANGE (d);` +
+          ` CREATE TABLE ${FIXTURE_SCHEMA}.${child} PARTITION OF ${FIXTURE_SCHEMA}.${parent}` +
+          ` FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');` +
+          ` INSERT INTO ${FIXTURE_SCHEMA}.${parent} SELECT g, DATE '2026-06-01' FROM generate_series(1, 500) g`,
+      );
+      assert.equal(setup.ok, true, `partitioned-size fixture setup failed: ${setup.error}`);
+      try {
+        const data = await describeFixtureTable(parent);
+        assert.equal(data.kind, "partitioned_table");
+        assert.ok(
+          Number(data.total_size_bytes) > 0,
+          `a partitioned parent with 500 rows must not report 0, got ${data.total_size_bytes}`,
+        );
+        assert.ok(Number(data.relation_size_bytes) > 0);
+      } finally {
+        await runInternal(`DROP TABLE IF EXISTS ${FIXTURE_SCHEMA}.${parent} CASCADE`);
+      }
+    });
+
+    it("describes a foreign table with null sizes and no failure", async () => {
+      if (!fdwFixtureAvailable()) return;
+      const res = (await describeTable.handler({ schema: FIXTURE_SCHEMA, table: "remote_users" })) as {
+        ok: boolean;
+        data?: DescribedTable;
+        error?: string;
+      };
+      assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+      const data = res.data;
+      assert.ok(data, "expected data");
+      assert.equal(data.kind, "foreign_table");
+      // pg_total_relation_size errors outright on a foreign table whose FDW
+      // does not implement the size callbacks. The relkind CASE in the storage
+      // query is what keeps that from taking the whole describe down.
+      assert.equal(data.total_size_bytes, null);
+      assert.equal(data.relation_size_bytes, null);
+      assert.equal(data.estimated_rows, null);
+      assert.ok(data.columns.length > 0, "the rest of the describe must still come back for a foreign table");
+      assert.equal(
+        data._warnings,
+        undefined,
+        `null sizes on a foreign table are expected, not a failed fetch: ${JSON.stringify(data._warnings)}`,
+      );
+    });
   });
 
   describe("pg_list_views", () => {
@@ -910,6 +1205,196 @@ describe("integration: schema tools", { skip: !integrationEnabled() }, () => {
       };
       assert.equal(res.ok, true);
       assert.ok((res.data ?? []).some((e) => e.name === "plpgsql"));
+    });
+  });
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // The '*' wildcard and the `pattern` name filter, against a live server.
+  //
+  // A second scratch schema is created alongside the fixture so the wildcard
+  // has something OUTSIDE test_fixture to return: with only one user schema in
+  // the cluster, a wildcard that silently behaved like a single-schema list
+  // would still pass. The schema is dropped in a finally.
+  // ─────────────────────────────────────────────────────────────────────────
+  describe("pg_list_* schema wildcard and name pattern (live)", () => {
+    const scratchSchema = "probe_wildcard_other";
+
+    async function withScratchSchema<T>(fn: () => Promise<T>): Promise<T> {
+      const setup = await runInternal(
+        `DROP SCHEMA IF EXISTS ${scratchSchema} CASCADE;` +
+          ` CREATE SCHEMA ${scratchSchema};` +
+          ` CREATE TABLE ${scratchSchema}.users_scratch (id int PRIMARY KEY);` +
+          ` CREATE VIEW ${scratchSchema}.users_scratch_v AS SELECT id FROM ${scratchSchema}.users_scratch;` +
+          ` CREATE FUNCTION ${scratchSchema}.users_scratch_fn() RETURNS int LANGUAGE SQL AS 'SELECT 1'`,
+      );
+      assert.equal(setup.ok, true, `scratch schema setup failed: ${setup.error}`);
+      try {
+        return await fn();
+      } finally {
+        await runInternal(`DROP SCHEMA IF EXISTS ${scratchSchema} CASCADE`);
+      }
+    }
+
+    it("schema '*' returns relations from more than one user schema, each row naming its schema", async () => {
+      await withScratchSchema(async () => {
+        const res = (await listTables.handler({ schema: "*", limit: 10_000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+          error?: string;
+        };
+        assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+        const rows = res.data ?? [];
+        const schemas = new Set(rows.map((r) => r.schema));
+        assert.ok(
+          schemas.has(FIXTURE_SCHEMA),
+          `expected ${FIXTURE_SCHEMA} in wildcard listing: ${JSON.stringify([...schemas])}`,
+        );
+        assert.ok(
+          schemas.has(scratchSchema),
+          `expected ${scratchSchema} in wildcard listing: ${JSON.stringify([...schemas])}`,
+        );
+        // Every row carries a schema, and none is a system schema.
+        for (const row of rows) {
+          assert.ok(row.schema, `row ${JSON.stringify(row)} has no schema`);
+          assert.ok(
+            !["pg_catalog", "information_schema"].includes(row.schema) &&
+              !row.schema.startsWith("pg_toast") &&
+              !row.schema.startsWith("pg_temp_"),
+            `wildcard listing leaked a system schema: ${row.schema}`,
+          );
+        }
+        const hit = rows.find((r) => r.schema === scratchSchema && r.name === "users_scratch");
+        assert.ok(hit, "expected the scratch table under its own schema name");
+      });
+    });
+
+    it("'all' is accepted as an alias for '*'", async () => {
+      await withScratchSchema(async () => {
+        const star = (await listTables.handler({ schema: "*", limit: 10_000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+        };
+        const all = (await listTables.handler({ schema: "all", limit: 10_000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+        };
+        assert.equal(star.ok, true);
+        assert.equal(all.ok, true);
+        assert.deepEqual(all.data, star.data, "'all' and '*' must return exactly the same listing");
+      });
+    });
+
+    it("omitting schema still lists only 'public' (backward compatible default)", async () => {
+      await withScratchSchema(async () => {
+        const res = (await listTables.handler({})) as {
+          ok: boolean;
+          data?: { schema: string }[];
+          error?: string;
+        };
+        assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+        for (const row of res.data ?? []) {
+          assert.equal(row.schema, "public", `a default listing must not reach ${row.schema}`);
+        }
+      });
+    });
+
+    it("pattern narrows the listing by relation name, case-insensitively", async () => {
+      await withScratchSchema(async () => {
+        const res = (await listTables.handler({ schema: "*", pattern: "%USERS_SCRATCH%", limit: 10_000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+          error?: string;
+        };
+        assert.equal(res.ok, true, `expected ok, got error: ${res.error}`);
+        const rows = res.data ?? [];
+        assert.ok(rows.length > 0, "expected at least the scratch table to match '%USERS_SCRATCH%'");
+        for (const row of rows) {
+          assert.match(row.name, /users_scratch/i, `pattern should have excluded ${row.name}`);
+        }
+        assert.ok(
+          !rows.some((r) => r.name === "posts"),
+          `posts does not match the pattern and must not be returned: ${JSON.stringify(rows)}`,
+        );
+      });
+    });
+
+    it("pattern filters views and functions too, on the same parameter", async () => {
+      await withScratchSchema(async () => {
+        const views = (await listViews.handler({ schema: "*", pattern: "%USERS_SCRATCH%", limit: 1000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+          error?: string;
+        };
+        assert.equal(views.ok, true, `expected ok, got error: ${views.error}`);
+        const viewNames = (views.data ?? []).map((v) => v.name);
+        assert.ok(
+          viewNames.includes("users_scratch_v"),
+          `expected the scratch view to match, got ${JSON.stringify(viewNames)}`,
+        );
+        assert.ok(
+          !viewNames.includes("user_post_counts"),
+          `the fixture view does not match and must be excluded: ${JSON.stringify(viewNames)}`,
+        );
+
+        const fns = (await listFunctions.handler({ schema: "*", pattern: "%USERS_SCRATCH%", limit: 1000 })) as {
+          ok: boolean;
+          data?: { schema: string; name: string }[];
+          error?: string;
+        };
+        assert.equal(fns.ok, true, `expected ok, got error: ${fns.error}`);
+        assert.ok(
+          (fns.data ?? []).some((f) => f.name === "users_scratch_fn" && f.schema === scratchSchema),
+          `expected the scratch function, got ${JSON.stringify(fns.data)}`,
+        );
+        assert.ok(
+          !(fns.data ?? []).some((f) => f.name === "user_count"),
+          `the fixture function does not match and must be excluded: ${JSON.stringify(fns.data)}`,
+        );
+      });
+    });
+
+    it("the list tools return the {rows, truncated?} envelope and set truncated only when the cap bit (live)", async () => {
+      // The fixture schema has >2 tables, so limit 2 cuts and limit 10000 does not.
+      const cut = (await listTablesTool.handler({ schema: FIXTURE_SCHEMA, limit: 2 })) as {
+        ok: boolean;
+        data?: { rows: { name: string }[]; truncated?: boolean };
+        error?: string;
+      };
+      assert.equal(cut.ok, true, cut.error);
+      assert.equal(cut.data?.rows.length, 2, "the envelope rows must carry exactly `limit`");
+      assert.equal(cut.data?.truncated, true, "limit 2 over the fixture schema must report truncated");
+
+      const full = (await listTablesTool.handler({ schema: FIXTURE_SCHEMA, limit: 10_000 })) as {
+        ok: boolean;
+        data?: { rows: unknown[]; truncated?: boolean };
+        error?: string;
+      };
+      assert.equal(full.ok, true, full.error);
+      assert.ok((full.data?.rows.length ?? 0) > 2);
+      assert.equal("truncated" in (full.data ?? {}), false, "an uncapped listing carries no truncated key");
+      assert.equal(listTablesTool.outputSchema.safeParse(full.data).success, true);
+
+      // Views and functions share the envelope. The fixture schema has one
+      // function, so the functions case lists the wildcard instead (many
+      // routines across the cluster, so limit 1 always cuts).
+      const views = (await listViewsTool.handler({ schema: FIXTURE_SCHEMA, limit: 1 })) as {
+        ok: boolean;
+        data?: { rows: unknown[]; truncated?: boolean };
+        error?: string;
+      };
+      assert.equal(views.ok, true, views.error);
+      assert.equal(views.data?.truncated, true);
+      assert.equal(views.data?.rows.length, 1);
+      assert.equal(listViewsTool.outputSchema.safeParse(views.data).success, true);
+      const fns = (await listFunctionsTool.handler({ schema: "*", limit: 1 })) as {
+        ok: boolean;
+        data?: { rows: unknown[]; truncated?: boolean };
+        error?: string;
+      };
+      assert.equal(fns.ok, true, fns.error);
+      assert.equal(fns.data?.truncated, true);
+      assert.equal(fns.data?.rows.length, 1);
+      assert.equal(listFunctionsTool.outputSchema.safeParse(fns.data).success, true);
     });
   });
 

@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`pg_batch`** -- run a multi-statement SQL script statement by statement. Requires `ALLOW_WRITES=1` in
+  every mode (a batch is a write tool even when every statement is a SELECT). `mode`: `commit` (one
+  transaction, COMMIT; the first error rolls the whole script back), `rollback` (default; one transaction,
+  always ROLLBACK, to preview a migration), `autocommit` (each statement outside a transaction block, so
+  `VACUUM` / `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` / `CREATE DATABASE` / `ALTER SYSTEM`
+  work; stops on the first error and reports `committed`). `dry_run: true` is an alias for `rollback`
+  (rejected with `mode: "commit"`). Optional `max_rows` / `timeout_ms` only lower the configured caps and
+  are reported in `limits`. Returns `mode`, `rolled_back`, `note`, a per-statement `statements` array
+  (`index`, `verb`, `command`, `rowCount`, `rows`, `fields`, `truncated`, `committed` in autocommit),
+  `failed` (`index` / `sql` / `error`) on failure, and `committed` in autocommit. `commit` and `rollback`
+  refuse statements that end the transaction (`COMMIT`, `ROLLBACK`, ...); `rollback` also refuses blocked
+  functions (`dblink*`, `set_config`, ...). `readOnlyHint: false`, so it joins the "Always prompt" class
+  and the `POSTGRES_REQUIRE_APPROVAL` set.
+- **`pg_generate_types`** -- READ-ONLY TypeScript type generation from the live catalog, one catalog query
+  per call. `schemas` (default `["public"]`, `["*"]` or `all` for every non-system schema), `tables`,
+  `include_views` (default true), `enum_style` (`union` default, or `enum`). Emits one
+  `export interface <Relation>Row` per relation plus a `Database` schema -> relation lookup interface.
+  `int8` / `numeric` / `money`, text, temporal, network, bit and binary types map to `string`;
+  `json` / `jsonb` to `unknown`; `interval` and `point` / `circle` to their parsed object shapes; arrays
+  to `T[]` where node-pg has an array parser (and `string` where it does not); nullable columns (and
+  every view column) to `T | null`. Capped at 500 relations with a `_warnings` entry when it truncated.
+- **`pg_query` `dry_run`** -- runs the statement inside a transaction that is always rolled back and
+  returns the rows / `rowCount` with `rolled_back: true` and a `note`. Requires `ALLOW_WRITES=1` like any
+  write; allowed on a read-only statement too.
+- **`pg_query` per-call `max_rows` and `timeout_ms`** -- both only lower `POSTGRES_MAX_ROWS` /
+  `POSTGRES_STATEMENT_TIMEOUT_MS`; a higher request is clamped and reported in `limits`
+  (`max_rows` / `requested_max_rows`, `timeout_ms` / `requested_timeout_ms`). `timeout_ms` is installed as
+  `SET LOCAL statement_timeout` inside the call's transaction. `pg_readonly` accepts the same two.
+- **`pg_list_tables` / `pg_list_views` / `pg_list_functions` gain a schema wildcard and a name filter** --
+  `schema: "*"` (`"all"` is accepted as an alias) covers every non-system schema (`pg_catalog`,
+  `information_schema`, `pg_toast*`, `pg_temp_*` excluded), and `pattern` is a case-insensitive ILIKE
+  filter on the relation / view / routine name (`%` default; `_` is a LIKE wildcard). Rows carry `schema`
+  so a multi-schema listing is unambiguous.
+- **`pg_describe_table` now reports triggers, row-level security, index validity, row estimate and size** --
+  `triggers` (non-internal, name / definition / `enabled`: origin | disabled | replica | always),
+  `rls_enabled` / `rls_forced` plus `policies` (from `pg_policies`), index `valid` / `ready` with
+  `invalid_indexes` and a `_warnings` entry when any index is invalid, `estimated_rows` (reltuples; null
+  when never ANALYZEd) and `total_size_bytes` / `relation_size_bytes` (decimal strings, null for views and
+  foreign tables).
+
+### Changed
+- **Breaking:** **`date` and `timestamp without time zone` values now come back as postgres's raw text**
+  instead of a JS `Date` shifted by the process timezone. node-pg parsed OID 1082 / 1114 into `Date`
+  objects, and `JSON.stringify` then rendered `DATE '2026-03-01'` as `"2026-03-01T00:00:00.000Z"` -- or the
+  previous day under a non-UTC server timezone. The shared pg-types registry now installs a raw-text
+  parser for those two OIDs and their array forms (`date[]`, `timestamp[]`); `timestamptz` still comes
+  back as an ISO string. Any caller that parsed the JS Date must parse the text instead.
+- **`pg_list_tables`, `pg_list_views` and `pg_list_functions` now return `{rows, truncated?}`** (the
+  `rowsOutput` envelope the other capped tools use) instead of a bare array, and `truncated: true` is set
+  when the `limit` cap cut rows. A caller that indexed the result directly must read `.rows`; the `rows`
+  content and the `schema` / `pattern` parameters are unchanged.
+- **`pg_inspect_locks`, `pg_list_roles`, `pg_table_privileges` and `pg_table_bloat` return an object
+  `{rows, truncated?}` in the `content` text block** (their `structuredContent` already carried `rows`).
+  A client that did `JSON.parse(content[0].text)` as an array for those four must read `.rows`.
+- **The capped diagnostic tools report `truncated: true`.** `pg_inspect_locks`, `pg_list_roles`,
+  `pg_table_privileges`, `pg_table_bloat`, `pg_replication_status` (`slots` / `replicas`), `pg_advisor`
+  (any capped list), `pg_health` (`active_queries`), `pg_top_queries`, `pg_seq_scan_tables`,
+  `pg_unused_indexes`, `pg_io_stats` (`io` / `in_flight`), `pg_activity` (`waits`), `pg_server_stats`
+  (`autovacuum_scores`) and the three `pg_list_*` tools above now carry the `truncated` boolean
+  `pg_show_settings` established: present and true only when the cap cut rows. Truncation is measured by
+  fetching `limit + 1` rows, so a result ending exactly on the cap is not reported as truncated.
+- **`pg_generate_types` type mapping follows what node-pg actually returns** (measured on PG 19):
+  `interval` / `interval[]` map to the `postgres-interval` object shape, `point` / `circle` to their
+  `{x, y}` objects, `oid` to `number`, `bit`/`varbit`/`tsvector`/`tsquery`/`bytea` to `string`,
+  `numeric[]` to `number[]`, and an array with no pg-types parser (a user enum array, a domain's array,
+  an `int4range[]`) to `string` -- those arrive as the raw `{a,b}` literal. A zero-column table now
+  renders as an empty interface, a relation name containing `*/` can no longer break out of the doc
+  comment, and the catalog query caps the relation set at 501 in SQL instead of shipping every column of
+  a huge schema before slicing.
+- **`pg_batch` `mode: "commit"` reports a rolled-back transaction honestly:** when a statement fails the
+  response now sets `rolled_back: true` and the note says the transaction was rolled back, instead of
+  `rolled_back: false` and a note claiming it committed. `BEGIN` / `START TRANSACTION` is refused in
+  every mode. In `autocommit` it opened a transaction the batch did not own: the script reported
+  every statement `committed: true` while the connection reset rolled its work back (measured on
+  PG 19: the table did not exist afterwards). `ROLLBACK TRANSACTION TO SAVEPOINT` is now accepted
+  like `ROLLBACK WORK TO SAVEPOINT`, and a comment before `ROLLBACK TO SAVEPOINT` no longer makes
+  it read as a bare `ROLLBACK` and get refused; a `$` inside an identifier (`a$b$c`) no longer
+  splits a `pg_batch` script wrongly.
+- **`pg_describe_table` no longer lists a partitioned parent's trigger clones on each partition**
+  (`tgparentid = 0`), and `pg_batch`'s description says blocked-function checks apply to `rollback`.
+- README: `pg_batch` and `pg_generate_types` documented with the rest of the tools, `pg_batch` placed in
+  the "Always prompt" gating list and `pg_generate_types` in "Auto-allow", and the per-tool `truncated`
+  flag, schema wildcard / `pattern`, `dry_run` and raw temporal text noted where those tools are described.
+  `server.json`'s `ALLOW_WRITES` and `POSTGRES_REQUIRE_APPROVAL` descriptions now name `pg_batch` too.
+
 ## [0.17.3] - 2026-12-23
 
 ### Changed

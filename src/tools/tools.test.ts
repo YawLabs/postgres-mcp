@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import { z } from "zod";
 import { activityTools } from "./activity.js";
 import { adminTools } from "./admin.js";
+import { batchTools } from "./batch.js";
 import { explainTools } from "./explain.js";
 import { healthTools } from "./health.js";
 import { indexAdvisorTools } from "./index-advisor.js";
@@ -13,6 +14,7 @@ import { schemaTools } from "./schemas.js";
 import { serverStatsTools } from "./server-stats.js";
 import { settingsTools } from "./settings.js";
 import { statsTools } from "./stats.js";
+import { typecodegenTools } from "./typecodegen.js";
 
 // MUST mirror the `allTools` array in index.ts. A tool module missing here is
 // invisible to every structural check below -- duplicate names, the pg_ prefix,
@@ -22,6 +24,7 @@ import { statsTools } from "./stats.js";
 // against the spreads index.ts actually registers.
 const toolModules = {
   queryTools,
+  batchTools,
   schemaTools,
   explainTools,
   indexAdvisorTools,
@@ -32,6 +35,7 @@ const toolModules = {
   settingsTools,
   activityTools,
   serverStatsTools,
+  typecodegenTools,
 };
 const allTools = Object.values(toolModules).flat();
 
@@ -57,10 +61,6 @@ describe("Tool definitions", () => {
       else seen.add(name);
     }
     assert.equal(names.length, unique.size, `Duplicate tool names found: ${[...duplicates].join(", ")}`);
-  });
-
-  it("should have at least one tool", () => {
-    assert.ok(allTools.length > 0);
   });
 
   for (const tool of allTools) {
