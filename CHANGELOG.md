@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2027-01-01
+
 ### Added
 - **`pg_batch`** -- run a multi-statement SQL script statement by statement. Requires `ALLOW_WRITES=1` in
   every mode (a batch is a write tool even when every statement is a SELECT). `mode`: `commit` (one

@@ -1,6 +1,6 @@
 {
   "name": "@yawlabs/postgres-mcp",
-  "version": "0.17.3",
+  "version": "0.18.0",
   "mcpName": "io.github.YawLabs/postgres-mcp",
   "description": "PostgreSQL MCP server, read-only by default: query, multi-statement batch, schema introspection, TypeScript type generation, EXPLAIN plans, index advisor, and DBA health checks.",
   "license": "MIT",
